@@ -28,6 +28,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=wayland/protocols/xdg-shell.xml");
     println!("cargo:rerun-if-changed=wayland/protocols/xdg-decoration-unstable-v1.xml");
+    println!("cargo:rerun-if-changed=graphics/vulkan/fallback_include/vulkan/vulkan.h");
 
     // Locate Wayland protocol XMLs:
     // 1) pkg-config `wayland-protocols` pkgdatadir
@@ -81,6 +82,10 @@ fn main() {
         .file(&xdg_shell_c)
         .file(&xdg_deco_c);
 
+    if let Some(fallback_vk) = resolve_vulkan_fallback_include(&vulkan.include_paths) {
+        build.include(fallback_vk);
+    }
+
     for inc in vulkan
         .include_paths
         .iter()
@@ -94,6 +99,33 @@ fn main() {
     }
 
     build.compile("openfiles_gfx");
+}
+
+fn resolve_vulkan_fallback_include(pkg_includes: &[PathBuf]) -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed=OPENFILES_USE_BUNDLED_VULKAN_HEADERS");
+    let force_bundled = env::var("OPENFILES_USE_BUNDLED_VULKAN_HEADERS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if !force_bundled {
+        let has_system_headers = pkg_includes
+            .iter()
+            .map(PathBuf::as_path)
+            .chain([Path::new("/usr/include"), Path::new("/usr/local/include")])
+            .any(|dir| dir.join("vulkan/vulkan.h").exists());
+
+        if has_system_headers {
+            return None;
+        }
+    }
+
+    let fallback = PathBuf::from("graphics/vulkan/fallback_include");
+    assert!(
+        fallback.join("vulkan/vulkan.h").exists(),
+        "Missing system vulkan/vulkan.h (install vulkan-headers) and fallback '{}'",
+        fallback.display()
+    );
+    Some(fallback)
 }
 
 fn resolve_protocol_xml(system_rel: &str, bundled_rel: &str) -> PathBuf {

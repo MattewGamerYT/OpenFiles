@@ -29,7 +29,7 @@ sudo pacman -S --needed \
   freetype2 fontconfig sqlite poppler
 ```
 
-> Note: `wayland/protocols/` includes bundled copies of `xdg-shell.xml` and `xdg-decoration-unstable-v1.xml`, so `build.rs` automatically falls back to them if `wayland-protocols` is not installed on the host.
+> Note: `wayland/protocols/` bundles fallback copies of `xdg-shell.xml` and `xdg-decoration-unstable-v1.xml`, and `graphics/vulkan/fallback_include/` bundles fallback Khronos Vulkan C headers (`vulkan/vulkan.h`), so `build.rs` automatically falls back if `wayland-protocols` or `vulkan-headers` are not installed on the host.
 
 Ensure Rust 2024 toolchain is active:
 
