@@ -83,6 +83,7 @@ pub struct XdgPaths {
     pub config_file: PathBuf,
     pub data_dir: PathBuf,
     pub db_file: PathBuf,
+    #[allow(dead_code)]
     pub cache_dir: PathBuf,
     pub thumb_dir: PathBuf,
     pub trash_dir: PathBuf,

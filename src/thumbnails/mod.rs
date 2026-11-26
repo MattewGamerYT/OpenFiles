@@ -62,15 +62,20 @@ impl ThumbnailManager {
     }
 
     pub fn is_supported_image(path: &Path) -> bool {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg"
-        )
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("jpeg")
+            || ext.eq_ignore_ascii_case("webp")
+            || ext.eq_ignore_ascii_case("gif")
+            || ext.eq_ignore_ascii_case("bmp")
+            || ext.eq_ignore_ascii_case("svg")
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     pub fn get_or_request(&mut self, path: &Path, mtime_secs: i64, size_bytes: u64) -> Option<(u32, u32, u32)> {

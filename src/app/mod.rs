@@ -8,7 +8,7 @@ use self::widgets::{ContextMenuState, HitAction, HitBox, MenuCmd, ModalState, Pe
 
 use crate::configuration::{AppDatabase, OpenFilesConfig, ThemeKind, ViewMode, XdgPaths};
 use crate::filesystem::{
-    self, ConflictAction, DeviceEntry, FileEntry, PlaceEntry, SortKey,
+    self, ConflictAction, DeviceEntry, FileCategory, FileEntry, PlaceEntry, SortKey,
 };
 use crate::gfx_ffi::{
     DrawCmd, GfxBackend, OF_BTN_BACK, OF_BTN_FWD, OF_BTN_LEFT, OF_BTN_MIDDLE, OF_BTN_RIGHT,
@@ -59,6 +59,7 @@ enum FocusTarget {
 
 struct DirLoadResult {
     generation: u64,
+    #[allow(dead_code)]
     location: Location,
     result: Result<Vec<FileEntry>, String>,
 }
@@ -66,6 +67,7 @@ struct DirLoadResult {
 struct OpResult {
     outcome: filesystem::FileOpOutcome,
     op: PendingOpKind,
+    #[allow(dead_code)]
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
 }
@@ -128,6 +130,7 @@ pub struct OpenFilesApp {
     last_click_idx: Option<usize>,
 
     hit_boxes: Vec<HitBox>,
+    hovered_hit_idx: Option<usize>,
     draw_cmds: Vec<DrawCmd>,
     gpu_name: String,
     dirty: bool,
@@ -223,6 +226,7 @@ impl OpenFilesApp {
             last_click_time: Instant::now(),
             last_click_idx: None,
             hit_boxes: Vec::with_capacity(256),
+            hovered_hit_idx: None,
             draw_cmds: Vec::with_capacity(4096),
             gpu_name,
             dirty: true,
@@ -238,8 +242,10 @@ impl OpenFilesApp {
         while self.running {
             let timeout = if self.dirty || self.loading_dir || self.search_scanning {
                 8
+            } else if self.thumbnails.has_pending() || self.status_toast.is_some() {
+                60
             } else {
-                32
+                250
             };
             let n = self.gfx.poll_events(&mut events, timeout);
             if n < 0 {
@@ -565,26 +571,65 @@ impl OpenFilesApp {
         };
         let dest_dir = dest.clone();
 
+        // Check external Wayland clipboard first so copies from other apps override stale local paths
+        let external = self
+            .gfx
+            .get_clipboard("x-special/gnome-copied-files")
+            .and_then(|raw| parse_gnome_copied_files(&raw))
+            .or_else(|| {
+                self.gfx
+                    .get_clipboard("text/uri-list")
+                    .map(|raw| (PendingOpKind::Copy, parse_uri_list(&raw)))
+                    .filter(|(_, p)| !p.is_empty())
+            })
+            .or_else(|| {
+                self.gfx
+                    .get_clipboard("text/plain;charset=utf-8")
+                    .map(|raw| (PendingOpKind::Copy, parse_uri_list(&raw)))
+                    .filter(|(_, p)| !p.is_empty())
+            });
+
         if !self.clipboard_paths.is_empty() {
-            let op = match self.clipboard_mode {
-                Some(ClipboardMode::Cut) => PendingOpKind::Move,
-                _ => PendingOpKind::Copy,
-            };
-            let srcs = self.clipboard_paths.clone();
-            if op_is_cut(&self.clipboard_mode) {
-                self.clipboard_paths.clear();
-                self.clipboard_mode = None;
+            let matches_internal = external
+                .as_ref()
+                .map(|(_, ext_paths)| ext_paths == &self.clipboard_paths)
+                .unwrap_or(true);
+            if matches_internal {
+                let op = match self.clipboard_mode {
+                    Some(ClipboardMode::Cut) => PendingOpKind::Move,
+                    _ => PendingOpKind::Copy,
+                };
+                let srcs = self.clipboard_paths.clone();
+                if op_is_cut(&self.clipboard_mode) {
+                    self.clipboard_paths.clear();
+                    self.clipboard_mode = None;
+                }
+                self.start_file_op(op, srcs, dest_dir, None);
+                return;
             }
-            self.start_file_op(op, srcs, dest_dir, None);
-            return;
         }
 
-        if let Some(clip) = self.gfx.get_clipboard("text/uri-list") {
-            let paths = parse_uri_list(&clip);
-            if !paths.is_empty() {
-                self.start_file_op(PendingOpKind::Copy, paths, dest_dir, None);
-            }
+        if let Some((op, paths)) = external {
+            self.clipboard_paths.clear();
+            self.clipboard_mode = None;
+            self.start_file_op(op, paths, dest_dir, None);
+        } else {
+            self.show_toast("Clipboard has no files to paste");
         }
+    }
+
+    fn copy_text_to_clipboard(&self, text: &str) {
+        if !text.is_empty() {
+            self.gfx.set_clipboard("text/plain;charset=utf-8", text);
+        }
+    }
+
+    fn paste_text_from_clipboard(&self) -> Option<String> {
+        self.gfx
+            .get_clipboard("text/plain;charset=utf-8")
+            .or_else(|| self.gfx.get_clipboard("text/plain"))
+            .map(|s| s.lines().next().unwrap_or("").trim_end_matches('\r').to_string())
+            .filter(|s| !s.is_empty())
     }
 
     fn handle_event(&mut self, ev: RawEvent) {
@@ -614,7 +659,6 @@ impl OpenFilesApp {
                     }
                 } else {
                     self.update_hover_cursor();
-                    self.dirty = true;
                 }
             }
             OF_EVENT_POINTER_BUTTON => self.handle_pointer_button(ev),
@@ -633,15 +677,21 @@ impl OpenFilesApp {
         }
     }
 
-    fn update_hover_cursor(&self) {
+    fn update_hover_cursor(&mut self) {
         let mut cursor = OF_CURSOR_DEFAULT;
-        for hb in self.hit_boxes.iter().rev() {
+        let mut hit_idx = None;
+        for (i, hb) in self.hit_boxes.iter().enumerate().rev() {
             if hb.rect.contains(self.mouse_x, self.mouse_y) {
                 cursor = hb.cursor;
+                hit_idx = Some(i);
                 break;
             }
         }
         self.gfx.set_cursor(cursor);
+        if hit_idx != self.hovered_hit_idx {
+            self.hovered_hit_idx = hit_idx;
+            self.dirty = true;
+        }
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<HitAction> {
@@ -1171,12 +1221,36 @@ impl OpenFilesApp {
         let shift = (ev.modifiers & OF_MOD_SHIFT) != 0;
         let alt = (ev.modifiers & OF_MOD_ALT) != 0;
         let sym = ev.keysym;
-        let ascii = ev.utf8_str().chars().next().map(|c| c.to_ascii_lowercase());
+        let ascii = key_shortcut_char(&ev);
 
         // Handle active text modal first
         if let Some(ref mut modal) = self.modal {
             match modal {
                 ModalState::NewFolder(inp) | ModalState::NewFile(inp) | ModalState::Rename { input: inp, .. } => {
+                    if ctrl && !alt {
+                        match ascii {
+                            Some('c') => {
+                                let txt = inp.text.clone();
+                                self.copy_text_to_clipboard(&txt);
+                                return;
+                            }
+                            Some('v') => {
+                                if let Some(clip) = self.paste_text_from_clipboard() {
+                                    if let Some(ModalState::NewFolder(i) | ModalState::NewFile(i) | ModalState::Rename { input: i, .. }) = self.modal.as_mut() {
+                                        i.insert_str(&clip);
+                                    }
+                                    self.dirty = true;
+                                }
+                                return;
+                            }
+                            Some('a') => {
+                                inp.end();
+                                self.dirty = true;
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     match sym {
                         XKB_KEY_ESCAPE => {
                             self.modal = None;
@@ -1211,7 +1285,16 @@ impl OpenFilesApp {
                     }
                     return;
                 }
-                ModalState::Properties(_) | ModalState::About | ModalState::ConflictPrompt { .. } => {
+                ModalState::ConflictPrompt { .. } => {
+                    if sym == XKB_KEY_ESCAPE {
+                        self.modal = None;
+                        self.dirty = true;
+                    } else if sym == XKB_KEY_RETURN {
+                        self.resolve_conflict_modal(ConflictAction::KeepBoth);
+                    }
+                    return;
+                }
+                ModalState::Properties(_) | ModalState::About => {
                     if sym == XKB_KEY_ESCAPE || sym == XKB_KEY_RETURN {
                         self.modal = None;
                         self.dirty = true;
@@ -1294,6 +1377,28 @@ impl OpenFilesApp {
 
         // Location / Search text bar input
         if self.focus == FocusTarget::LocationBar {
+            if ctrl && !alt {
+                match ascii {
+                    Some('c') => {
+                        let txt = self.location_input.text.clone();
+                        self.copy_text_to_clipboard(&txt);
+                        return;
+                    }
+                    Some('v') => {
+                        if let Some(clip) = self.paste_text_from_clipboard() {
+                            self.location_input.insert_str(&clip);
+                            self.dirty = true;
+                        }
+                        return;
+                    }
+                    Some('a') => {
+                        self.location_input.end();
+                        self.dirty = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match sym {
                 XKB_KEY_ESCAPE => {
                     self.focus = FocusTarget::FileList;
@@ -1328,6 +1433,28 @@ impl OpenFilesApp {
         }
 
         if self.focus == FocusTarget::SearchBar {
+            if ctrl && !alt {
+                match ascii {
+                    Some('c') => {
+                        let txt = self.search_input.text.clone();
+                        self.copy_text_to_clipboard(&txt);
+                        return;
+                    }
+                    Some('v') => {
+                        if let Some(clip) = self.paste_text_from_clipboard() {
+                            self.search_input.insert_str(&clip);
+                            self.trigger_search();
+                        }
+                        return;
+                    }
+                    Some('a') => {
+                        self.search_input.end();
+                        self.dirty = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let mut changed = false;
             match sym {
                 XKB_KEY_ESCAPE => {
@@ -1467,40 +1594,40 @@ impl OpenFilesApp {
         let mut cur_y = 0.0f32;
         // Optional clean CSD header bar when compositor doesn't provide server decorations
         if !self.gfx.has_server_decorations() {
-            let hdr_h = 34.0;
+            let hdr_h = 30.0;
             self.push_rect(Rect::new(0.0, 0.0, w, hdr_h), pal.bg_toolbar, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, full_clip);
             if let Some(slot) = self.icons.app_icon_slot {
                 self.draw_cmds.push(DrawCmd::tex(TexCmd {
-                    x: 12.0,
-                    y: 7.0,
-                    w: 20.0,
-                    h: 20.0,
+                    x: 10.0,
+                    y: 6.0,
+                    w: 18.0,
+                    h: 18.0,
                     u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
                     r: 1.0, g: 1.0, b: 1.0, a: 1.0,
                     mode: 1,
                     tex_slot: slot,
-                    corner_radius: 4.0,
+                    corner_radius: 2.0,
                     _pad: 0.0,
                     clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
                 }));
             }
-            let title_x = if self.icons.app_icon_slot.is_some() { 40.0 } else { 14.0 };
+            let title_x = if self.icons.app_icon_slot.is_some() { 34.0 } else { 12.0 };
             let title = self.nav.current.title();
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &title, title_x, 9.0, pal.text_secondary, full_clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &title, title_x, 7.0, pal.text_secondary, full_clip);
             self.hit_boxes.push(HitBox {
-                rect: Rect::new(0.0, 0.0, (w - 110.0).max(40.0), hdr_h),
+                rect: Rect::new(0.0, 0.0, (w - 98.0).max(40.0), hdr_h),
                 action: HitAction::WindowDragMove,
                 cursor: OF_CURSOR_DEFAULT,
             });
 
             // Window controls (right)
             let btns = [
-                (w - 102.0, "−", HitAction::WindowMinimize, false),
-                (w - 68.0, "□", HitAction::WindowMaximize, false),
-                (w - 34.0, "×", HitAction::WindowClose, true),
+                (w - 92.0, "−", HitAction::WindowMinimize, false),
+                (w - 62.0, "□", HitAction::WindowMaximize, false),
+                (w - 32.0, "×", HitAction::WindowClose, true),
             ];
             for (bx, lbl, act, danger) in btns {
-                let r = Rect::new(bx, 5.0, 26.0, 24.0);
+                let r = Rect::new(bx, 4.0, 26.0, 22.0);
                 let hov = r.contains(self.mouse_x, self.mouse_y);
                 let bg = if hov && danger {
                     pal.danger
@@ -1509,24 +1636,24 @@ impl OpenFilesApp {
                 } else {
                     Color::rgba(0, 0, 0, 0.0)
                 };
-                self.push_rect(r, bg, Color::rgba(0, 0, 0, 0.0), 6.0, 0.0, 0.0, full_clip);
+                self.push_rect(r, bg, Color::rgba(0, 0, 0, 0.0), 3.0, 0.0, 0.0, full_clip);
                 let tw = self.text.measure(TextStyle::UiBody, lbl);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, lbl, bx + (26.0 - tw) * 0.5, 7.0, pal.text_primary, full_clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, lbl, bx + (26.0 - tw) * 0.5, 6.0, pal.text_primary, full_clip);
                 self.hit_boxes.push(HitBox { rect: r, action: act, cursor: OF_CURSOR_POINTER });
             }
             self.push_rect(Rect::new(0.0, hdr_h - 1.0, w, 1.0), pal.border_subtle, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, full_clip);
             cur_y = hdr_h;
         }
 
-        let toolbar_h = 48.0;
-        let status_h = 28.0;
+        let toolbar_h = 40.0;
+        let status_h = 24.0;
 
         self.render_toolbar(Rect::new(0.0, cur_y, w, toolbar_h), &pal);
         cur_y += toolbar_h;
 
         let body_h = (h - cur_y - status_h).max(120.0);
-        let sidebar_w = if self.config.sidebar_collapsed { 0.0 } else { self.config.sidebar_width.clamp(170.0, 320.0) };
-        let preview_w = if self.config.show_preview_pane && w > 820.0 { 280.0 } else { 0.0 };
+        let sidebar_w = if self.config.sidebar_collapsed { 0.0 } else { self.config.sidebar_width.clamp(168.0, 300.0) };
+        let preview_w = if self.config.show_preview_pane && w > 820.0 { 268.0 } else { 0.0 };
 
         if sidebar_w > 0.0 {
             self.render_sidebar(Rect::new(0.0, cur_y, sidebar_w, body_h), &pal);
@@ -1614,16 +1741,16 @@ impl OpenFilesApp {
             Color::rgba(0, 0, 0, 0.0)
         };
         let border = if active { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) };
-        self.push_rect(r, fill, border, 7.0, if active { 1.0 } else { 0.0 }, 0.0, clip);
+        self.push_rect(r, fill, border, 3.0, if active { 1.0 } else { 0.0 }, 0.0, clip);
 
         let tint = if !enabled {
-            pal.text_muted.with_alpha(0.45)
+            pal.text_muted.with_alpha(0.42)
         } else if active {
             pal.accent
         } else {
             pal.text_primary
         };
-        let isz = 16.0;
+        let isz = 15.0;
         self.icons.draw(
             &mut self.draw_cmds,
             icon,
@@ -1647,97 +1774,97 @@ impl OpenFilesApp {
         self.push_rect(bar, pal.bg_toolbar, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
         self.push_rect(Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0), pal.border_subtle, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
 
-        let by = bar.y + 8.0;
-        let bs = 32.0;
-        let mut x = bar.x + 10.0;
+        let by = bar.y + 6.0;
+        let bs = 28.0;
+        let mut x = bar.x + 8.0;
 
         self.draw_icon_btn(Rect::new(x, by, bs, bs), UiIcon::SidebarToggle, !self.config.sidebar_collapsed, true, HitAction::SidebarToggle, pal, clip);
-        x += bs + 4.0;
+        x += bs + 3.0;
         self.draw_icon_btn(Rect::new(x, by, bs, bs), UiIcon::Back, false, self.nav.can_go_back(), HitAction::NavBack, pal, clip);
         x += bs + 2.0;
         self.draw_icon_btn(Rect::new(x, by, bs, bs), UiIcon::Forward, false, self.nav.can_go_forward(), HitAction::NavForward, pal, clip);
         x += bs + 2.0;
         self.draw_icon_btn(Rect::new(x, by, bs, bs), UiIcon::Refresh, false, true, HitAction::NavRefresh, pal, clip);
-        x += bs + 10.0;
+        x += bs + 8.0;
 
         // Right-side controls reservation
-        let mut rx = bar.x + bar.w - 10.0;
+        let mut rx = bar.x + bar.w - 8.0;
         let right_menu = Rect::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + 3.0;
         let theme_btn = Rect::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + 3.0;
         let preview_btn = Rect::new(rx - bs, by, bs, bs);
-        rx -= bs + 6.0;
+        rx -= bs + 5.0;
 
         // View mode segmented group
         let seg_w = bs * 3.0 + 4.0;
         let seg_rect = Rect::new(rx - seg_w, by, seg_w, bs);
-        self.push_rect(seg_rect, pal.bg_input, pal.border_subtle, 8.0, 1.0, 0.0, clip);
+        self.push_rect(seg_rect, pal.bg_input, pal.border_subtle, 3.0, 1.0, 0.0, clip);
         self.draw_icon_btn(Rect::new(seg_rect.x + 2.0, by + 2.0, bs - 2.0, bs - 4.0), UiIcon::Grid, self.config.view_mode == ViewMode::Grid, true, HitAction::ViewGrid, pal, clip);
         self.draw_icon_btn(Rect::new(seg_rect.x + bs + 1.0, by + 2.0, bs - 2.0, bs - 4.0), UiIcon::List, self.config.view_mode == ViewMode::List, true, HitAction::ViewList, pal, clip);
         self.draw_icon_btn(Rect::new(seg_rect.x + bs * 2.0, by + 2.0, bs - 2.0, bs - 4.0), UiIcon::Details, self.config.view_mode == ViewMode::Details, true, HitAction::ViewDetails, pal, clip);
-        rx -= seg_w + 6.0;
+        rx -= seg_w + 5.0;
 
         // Grid size +/- when in Grid mode
         if self.config.view_mode == ViewMode::Grid {
-            let dec_r = Rect::new(rx - 52.0, by, 24.0, bs);
-            let inc_r = Rect::new(rx - 26.0, by, 24.0, bs);
-            self.push_rect(dec_r, pal.bg_input, pal.border_subtle, 6.0, 1.0, 0.0, clip);
-            self.push_rect(inc_r, pal.bg_input, pal.border_subtle, 6.0, 1.0, 0.0, clip);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "-", dec_r.x + 9.0, by + 7.0, pal.text_primary, clip);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "+", inc_r.x + 7.0, by + 7.0, pal.text_primary, clip);
+            let dec_r = Rect::new(rx - 48.0, by, 23.0, bs);
+            let inc_r = Rect::new(rx - 23.0, by, 23.0, bs);
+            self.push_rect(dec_r, pal.bg_input, pal.border_subtle, 3.0, 1.0, 0.0, clip);
+            self.push_rect(inc_r, pal.bg_input, pal.border_subtle, 3.0, 1.0, 0.0, clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "-", dec_r.x + 8.5, by + 5.0, pal.text_primary, clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "+", inc_r.x + 7.0, by + 5.0, pal.text_primary, clip);
             self.hit_boxes.push(HitBox { rect: dec_r, action: HitAction::GridSizeDown, cursor: OF_CURSOR_POINTER });
             self.hit_boxes.push(HitBox { rect: inc_r, action: HitAction::GridSizeUp, cursor: OF_CURSOR_POINTER });
-            rx -= 58.0;
+            rx -= 53.0;
         }
 
         // Hidden files toggle (Eye)
         let eye_icon = if self.config.show_hidden { UiIcon::EyeOpen } else { UiIcon::EyeClosed };
         self.draw_icon_btn(Rect::new(rx - bs, by, bs, bs), eye_icon, self.config.show_hidden, true, HitAction::HiddenToggle, pal, clip);
-        rx -= bs + 4.0;
+        rx -= bs + 3.0;
 
         // Search input or search button
-        let search_w = if self.search_active { 230.0 } else { bs };
+        let search_w = if self.search_active { 220.0 } else { bs };
         let search_r = Rect::new(rx - search_w, by, search_w, bs);
         if self.search_active {
             let border = if self.focus == FocusTarget::SearchBar { pal.border_accent } else { pal.border_subtle };
-            self.push_rect(search_r, pal.bg_input, border, 8.0, 1.0, 0.0, clip);
-            self.icons.draw(&mut self.draw_cmds, UiIcon::Search, search_r.x + 9.0, by + 8.0, 15.0, pal.text_muted, clip);
+            self.push_rect(search_r, pal.bg_input, border, 3.0, 1.0, 0.0, clip);
+            self.icons.draw(&mut self.draw_cmds, UiIcon::Search, search_r.x + 7.0, by + 7.0, 14.0, pal.text_muted, clip);
             let query_disp = if self.search_input.text.is_empty() {
                 "Search files..."
             } else {
                 &self.search_input.text
             };
             let qcol = if self.search_input.text.is_empty() { pal.text_muted } else { pal.text_primary };
-            let txt_clip = [search_r.x + 28.0, search_r.y, search_r.w - 92.0, search_r.h];
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, query_disp, search_r.x + 30.0, by + 9.0, qcol, txt_clip);
+            let txt_clip = [search_r.x + 25.0, search_r.y, search_r.w - 86.0, search_r.h];
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, query_disp, search_r.x + 27.0, by + 7.0, qcol, txt_clip);
 
             // Recursive subdirs toggle badge inside search bar
-            let sub_r = Rect::new(search_r.x + search_r.w - 60.0, by + 5.0, 36.0, 22.0);
+            let sub_r = Rect::new(search_r.x + search_r.w - 58.0, by + 4.0, 34.0, 20.0);
             self.push_rect(
                 sub_r,
                 if self.config.search_recursive { pal.bg_selection } else { pal.bg_hover },
                 if self.config.search_recursive { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) },
-                5.0,
+                2.0,
                 1.0,
                 0.0,
                 clip,
             );
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Sub", sub_r.x + 6.0, by + 8.0, pal.text_secondary, clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Sub", sub_r.x + 5.0, by + 6.0, pal.text_secondary, clip);
             self.hit_boxes.push(HitBox { rect: sub_r, action: HitAction::SearchRecursiveToggle, cursor: OF_CURSOR_POINTER });
 
-            let clr_r = Rect::new(search_r.x + search_r.w - 22.0, by + 6.0, 18.0, 20.0);
-            self.icons.draw(&mut self.draw_cmds, UiIcon::Close, clr_r.x + 2.0, clr_r.y + 3.0, 13.0, pal.text_muted, clip);
+            let clr_r = Rect::new(search_r.x + search_r.w - 21.0, by + 4.0, 18.0, 20.0);
+            self.icons.draw(&mut self.draw_cmds, UiIcon::Close, clr_r.x + 3.0, clr_r.y + 4.0, 12.0, pal.text_muted, clip);
             self.hit_boxes.push(HitBox { rect: clr_r, action: HitAction::SearchClear, cursor: OF_CURSOR_POINTER });
             self.hit_boxes.push(HitBox {
-                rect: Rect::new(search_r.x, search_r.y, search_r.w - 64.0, search_r.h),
+                rect: Rect::new(search_r.x, search_r.y, search_r.w - 62.0, search_r.h),
                 action: HitAction::SearchToggle,
                 cursor: OF_CURSOR_TEXT,
             });
         } else {
             self.draw_icon_btn(search_r, UiIcon::Search, false, true, HitAction::SearchToggle, pal, clip);
         }
-        rx -= search_w + 8.0;
+        rx -= search_w + 6.0;
 
         // Draw right-aligned controls
         self.draw_icon_btn(preview_btn, UiIcon::Preview, self.config.show_preview_pane, true, HitAction::PreviewToggle, pal, clip);
@@ -1752,36 +1879,35 @@ impl OpenFilesApp {
         let loc_w = (rx - x).max(120.0);
         let loc_r = Rect::new(x, by, loc_w, bs);
         let loc_border = if self.focus == FocusTarget::LocationBar { pal.border_accent } else { pal.border_subtle };
-        self.push_rect(loc_r, pal.bg_input, loc_border, 8.0, 1.0, 0.0, clip);
+        self.push_rect(loc_r, pal.bg_input, loc_border, 3.0, 1.0, 0.0, clip);
 
         if self.focus == FocusTarget::LocationBar {
             let loc_clip = [loc_r.x + 8.0, loc_r.y, loc_r.w - 16.0, loc_r.h];
             let txt = &self.location_input.text;
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, txt, loc_r.x + 10.0, by + 7.0, pal.text_primary, loc_clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, txt, loc_r.x + 8.0, by + 5.0, pal.text_primary, loc_clip);
             let pre = &txt[..self.location_input.cursor.min(txt.len())];
-            let cx = loc_r.x + 10.0 + self.text.measure(TextStyle::UiBody, pre);
-            self.push_rect(Rect::new(cx, by + 6.0, 1.5, 20.0), pal.accent, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, loc_clip);
+            let cx = loc_r.x + 8.0 + self.text.measure(TextStyle::UiBody, pre);
+            self.push_rect(Rect::new(cx, by + 5.0, 1.5, 18.0), pal.accent, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, loc_clip);
         } else {
-            let loc_clip = [loc_r.x + 6.0, loc_r.y, loc_r.w - 12.0, loc_r.h];
+            let loc_clip = [loc_r.x + 4.0, loc_r.y, loc_r.w - 8.0, loc_r.h];
             self.hit_boxes.push(HitBox { rect: loc_r, action: HitAction::LocationFocus, cursor: OF_CURSOR_TEXT });
 
             let segs = self.nav.breadcrumbs();
             let mut bx = loc_r.x + 6.0;
             for (i, seg) in segs.iter().enumerate() {
-                if bx > loc_r.x + loc_r.w - 24.0 {
+                if bx > loc_r.x + loc_r.w - 22.0 {
                     break;
                 }
                 let tw = self.text.measure(TextStyle::UiSmall, &seg.label);
-                let pill_w = (tw + 14.0).min(150.0);
-                let sr = Rect::new(bx, by + 4.0, pill_w, bs - 8.0);
+                let seg_w = (tw + 12.0).min(150.0);
+                let sr = Rect::new(bx, by + 3.0, seg_w, bs - 6.0);
                 let hov = sr.contains(self.mouse_x, self.mouse_y);
                 if hov {
-                    self.push_rect(sr, pal.bg_hover, Color::rgba(0, 0, 0, 0.0), 6.0, 0.0, 0.0, loc_clip);
+                    self.push_rect(sr, pal.bg_hover, Color::rgba(0, 0, 0, 0.0), 2.0, 0.0, 0.0, loc_clip);
                 }
-                let lbl_t = self.text.truncate_ellipsis(TextStyle::UiSmall, &seg.label, pill_w - 10.0);
                 let is_last = i + 1 == segs.len();
                 let tc = if is_last { pal.text_primary } else { pal.text_secondary };
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &lbl_t, sr.x + 7.0, by + 8.0, tc, loc_clip);
+                self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, &seg.label, sr.x + 6.0, by + 7.0, seg_w - 10.0, tc, loc_clip);
                 if matches!(self.nav.current, Location::Directory(_)) {
                     self.hit_boxes.push(HitBox {
                         rect: sr,
@@ -1789,10 +1915,10 @@ impl OpenFilesApp {
                         cursor: OF_CURSOR_POINTER,
                     });
                 }
-                bx += pill_w + 2.0;
+                bx += seg_w + 1.0;
                 if !is_last {
-                    self.icons.draw(&mut self.draw_cmds, UiIcon::ChevronRight, bx, by + 10.0, 12.0, pal.text_muted, loc_clip);
-                    bx += 14.0;
+                    self.icons.draw(&mut self.draw_cmds, UiIcon::ChevronRight, bx, by + 8.0, 12.0, pal.text_muted, loc_clip);
+                    bx += 13.0;
                 }
             }
         }
@@ -1803,19 +1929,18 @@ impl OpenFilesApp {
         self.push_rect(sb, pal.bg_sidebar, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
         self.push_rect(Rect::new(sb.x + sb.w - 1.0, sb.y, 1.0, sb.h), pal.border_subtle, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
 
-        let mut y = sb.y + 12.0;
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "PLACES", sb.x + 16.0, y, pal.text_muted, clip);
-        y += 22.0;
+        let mut y = sb.y + 10.0;
+        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Places", sb.x + 12.0, y, pal.text_muted, clip);
+        y += 20.0;
 
-        let places = self.places.clone();
-        for p in places {
-            let r = Rect::new(sb.x + 8.0, y, sb.w - 16.0, 30.0);
-            let active = matches!(&self.nav.current, Location::Directory(cur) if *cur == p.path);
+        for i in 0..self.places.len() {
+            let r = Rect::new(sb.x + 6.0, y, sb.w - 12.0, 26.0);
+            let active = matches!(&self.nav.current, Location::Directory(cur) if *cur == self.places[i].path);
             let hov = r.contains(self.mouse_x, self.mouse_y);
             let bg = if active { pal.bg_selection } else if hov { pal.bg_hover } else { Color::rgba(0, 0, 0, 0.0) };
-            self.push_rect(r, bg, if active { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) }, 7.0, if active { 1.0 } else { 0.0 }, 0.0, clip);
+            self.push_rect(r, bg, Color::rgba(0, 0, 0, 0.0), 3.0, 0.0, 0.0, clip);
 
-            let icon = match p.id {
+            let icon = match self.places[i].id {
                 "home" => UiIcon::Home,
                 "desktop" => UiIcon::Desktop,
                 "downloads" => UiIcon::Downloads,
@@ -1825,48 +1950,53 @@ impl OpenFilesApp {
                 "videos" => UiIcon::Videos,
                 _ => UiIcon::Folder,
             };
-            self.icons.draw(&mut self.draw_cmds, icon, r.x + 10.0, r.y + 7.0, 15.0, if active { pal.accent } else { pal.text_secondary }, clip);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &p.label, r.x + 32.0, r.y + 6.0, if active { pal.text_primary } else { pal.text_secondary }, clip);
-            self.hit_boxes.push(HitBox { rect: r, action: HitAction::SidebarPlace(p.path), cursor: OF_CURSOR_POINTER });
-            y += 32.0;
+            self.icons.draw(&mut self.draw_cmds, icon, r.x + 8.0, r.y + 5.0, 15.0, if active { pal.accent } else { pal.text_secondary }, clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &self.places[i].label, r.x + 29.0, r.y + 4.0, if active { pal.text_primary } else { pal.text_secondary }, clip);
+            self.hit_boxes.push(HitBox { rect: r, action: HitAction::SidebarPlace(self.places[i].path.clone()), cursor: OF_CURSOR_POINTER });
+            y += 27.0;
         }
 
-        y += 12.0;
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "DEVICES", sb.x + 16.0, y, pal.text_muted, clip);
-        y += 22.0;
-
-        let devices = self.devices.clone();
-        for d in devices {
-            if y > sb.y + sb.h - 90.0 {
-                break;
-            }
-            let r = Rect::new(sb.x + 8.0, y, sb.w - 16.0, 38.0);
-            let active = matches!(&self.nav.current, Location::Directory(cur) if *cur == d.mount_point);
-            let hov = r.contains(self.mouse_x, self.mouse_y);
-            let bg = if active { pal.bg_selection } else if hov { pal.bg_hover } else { Color::rgba(0, 0, 0, 0.0) };
-            self.push_rect(r, bg, Color::rgba(0, 0, 0, 0.0), 7.0, 0.0, 0.0, clip);
-            self.icons.draw(&mut self.draw_cmds, UiIcon::Drive, r.x + 10.0, r.y + 8.0, 15.0, if active { pal.accent } else { pal.text_secondary }, clip);
-            let lbl = self.text.truncate_ellipsis(TextStyle::UiSmall, &d.label, r.w - 42.0);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &lbl, r.x + 32.0, r.y + 5.0, pal.text_primary, clip);
-            if d.total_bytes > 0 {
-                let sub = format!("{} free", filesystem::format_size(d.avail_bytes));
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &sub, r.x + 32.0, r.y + 20.0, pal.text_muted, clip);
-            }
-            self.hit_boxes.push(HitBox { rect: r, action: HitAction::SidebarDevice(d.mount_point), cursor: OF_CURSOR_POINTER });
-            y += 40.0;
-        }
-
-        y += 10.0;
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "OTHER", sb.x + 16.0, y, pal.text_muted, clip);
-        y += 22.0;
-        let tr = Rect::new(sb.x + 8.0, y, sb.w - 16.0, 30.0);
+        // Trash under Places (Dolphin places Trash cleanly alongside folders)
+        let tr = Rect::new(sb.x + 6.0, y, sb.w - 12.0, 26.0);
         let trash_active = matches!(self.nav.current, Location::Trash);
         let trash_hov = tr.contains(self.mouse_x, self.mouse_y);
         let tbg = if trash_active { pal.bg_selection } else if trash_hov { pal.bg_hover } else { Color::rgba(0, 0, 0, 0.0) };
-        self.push_rect(tr, tbg, Color::rgba(0, 0, 0, 0.0), 7.0, 0.0, 0.0, clip);
-        self.icons.draw(&mut self.draw_cmds, UiIcon::Trash, tr.x + 10.0, tr.y + 7.0, 15.0, if trash_active { pal.accent } else { pal.text_secondary }, clip);
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "Trash", tr.x + 32.0, tr.y + 6.0, pal.text_secondary, clip);
+        self.push_rect(tr, tbg, Color::rgba(0, 0, 0, 0.0), 3.0, 0.0, 0.0, clip);
+        self.icons.draw(&mut self.draw_cmds, UiIcon::Trash, tr.x + 8.0, tr.y + 5.0, 15.0, if trash_active { pal.accent } else { pal.text_secondary }, clip);
+        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "Trash", tr.x + 29.0, tr.y + 4.0, if trash_active { pal.text_primary } else { pal.text_secondary }, clip);
         self.hit_boxes.push(HitBox { rect: tr, action: HitAction::SidebarTrash, cursor: OF_CURSOR_POINTER });
+        y += 27.0;
+
+        y += 10.0;
+        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Devices", sb.x + 12.0, y, pal.text_muted, clip);
+        y += 20.0;
+
+        for i in 0..self.devices.len() {
+            if y > sb.y + sb.h - 42.0 {
+                break;
+            }
+            let r = Rect::new(sb.x + 6.0, y, sb.w - 12.0, 32.0);
+            let active = matches!(&self.nav.current, Location::Directory(cur) if *cur == self.devices[i].mount_point);
+            let hov = r.contains(self.mouse_x, self.mouse_y);
+            let bg = if active { pal.bg_selection } else if hov { pal.bg_hover } else { Color::rgba(0, 0, 0, 0.0) };
+            self.push_rect(r, bg, Color::rgba(0, 0, 0, 0.0), 3.0, 0.0, 0.0, clip);
+            self.icons.draw(&mut self.draw_cmds, UiIcon::Drive, r.x + 8.0, r.y + 6.0, 15.0, if active { pal.accent } else { pal.text_secondary }, clip);
+            self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, &self.devices[i].label, r.x + 29.0, r.y + 4.0, r.w - 36.0, pal.text_primary, clip);
+
+            // Thin 2px Dolphin-style capacity bar under device label
+            if self.devices[i].total_bytes > 0 {
+                let total = self.devices[i].total_bytes as f32;
+                let used = self.devices[i].total_bytes.saturating_sub(self.devices[i].avail_bytes) as f32;
+                let frac = (used / total).clamp(0.03, 1.0);
+                let bar_w = r.w - 38.0;
+                let bar_y = r.y + 22.0;
+                self.push_rect(Rect::new(r.x + 29.0, bar_y, bar_w, 2.0), pal.border_strong.with_alpha(0.5), Color::rgba(0, 0, 0, 0.0), 1.0, 0.0, 0.0, clip);
+                let fill_col = if frac > 0.90 { pal.warning } else { pal.accent };
+                self.push_rect(Rect::new(r.x + 29.0, bar_y, bar_w * frac, 2.0), fill_col, Color::rgba(0, 0, 0, 0.0), 1.0, 0.0, 0.0, clip);
+            }
+            self.hit_boxes.push(HitBox { rect: r, action: HitAction::SidebarDevice(self.devices[i].mount_point.clone()), cursor: OF_CURSOR_POINTER });
+            y += 34.0;
+        }
     }
 
     fn render_main_content(&mut self, area: Rect, pal: &ThemePalette) {
@@ -1896,27 +2026,32 @@ impl OpenFilesApp {
 
         // Marquee selection overlay
         if let Some(mr) = self.marquee_rect {
-            self.push_rect(mr, pal.bg_selection, pal.border_accent, 4.0, 1.0, 0.0, clip);
+            self.push_rect(mr, pal.bg_selection, pal.border_accent, 2.0, 1.0, 0.0, clip);
         }
 
         // Scrollbar
         if self.content_height > area.h {
-            let track = Rect::new(area.x + area.w - 8.0, area.y + 4.0, 5.0, area.h - 8.0);
+            let track = Rect::new(area.x + area.w - 7.0, area.y + 2.0, 4.0, area.h - 4.0);
             let ratio = (area.h / self.content_height).clamp(0.08, 1.0);
             let thumb_h = track.h * ratio;
             let max_scroll = (self.content_height - area.h).max(1.0);
             let thumb_y = track.y + (self.scroll_y / max_scroll) * (track.h - thumb_h);
-            self.push_rect(Rect::new(track.x, thumb_y, track.w, thumb_h), pal.border_strong.with_alpha(0.6), Color::rgba(0, 0, 0, 0.0), 2.5, 0.0, 0.0, clip);
+            self.push_rect(Rect::new(track.x, thumb_y, track.w, thumb_h), pal.border_strong.with_alpha(0.7), Color::rgba(0, 0, 0, 0.0), 1.5, 0.0, 0.0, clip);
         }
+    }
+
+    fn is_cut_path(&self, path: &std::path::Path) -> bool {
+        matches!(self.clipboard_mode, Some(ClipboardMode::Cut))
+            && self.clipboard_paths.iter().any(|p| p == path)
     }
 
     fn render_grid_view(&mut self, area: Rect, pal: &ThemePalette) {
         let clip = area.as_clip();
         let icon_sz = self.config.grid_icon_size as f32;
-        let tile_w = (icon_sz + 44.0).max(118.0);
-        let tile_h = icon_sz + 52.0;
-        let pad = 14.0;
-        let gap = 10.0;
+        let tile_w = (icon_sz + 40.0).max(112.0);
+        let tile_h = icon_sz + 44.0;
+        let pad = 12.0;
+        let gap = 8.0;
         let cols = (((area.w - pad * 2.0 + gap) / (tile_w + gap)).floor() as usize).max(1);
 
         let rows = (self.entries.len() + cols - 1) / cols;
@@ -1945,13 +2080,22 @@ impl OpenFilesApp {
                     Color::rgba(0, 0, 0, 0.0)
                 };
                 let border = if is_sel { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) };
-                self.push_rect(r, bg, border, 10.0, if is_sel { 1.0 } else { 0.0 }, 0.0, clip);
+                self.push_rect(r, bg, border, 3.0, if is_sel { 1.0 } else { 0.0 }, 0.0, clip);
 
-                let entry = self.entries[idx].clone();
+                let is_cut = self.is_cut_path(&self.entries[idx].path);
+                let is_hidden = self.entries[idx].is_hidden;
+                let alpha = if is_cut { 0.45 } else if is_hidden { 0.65 } else { 1.0 };
                 let ix = x + (tile_w - icon_sz) * 0.5;
-                let iy = y + 10.0;
+                let iy = y + 6.0;
 
-                if let Some((slot, tw, th)) = self.thumbnails.get_or_request(&entry.path, entry.modified_secs, entry.size) {
+                let thumb = if self.entries[idx].category == FileCategory::Image {
+                    let e = &self.entries[idx];
+                    self.thumbnails.get_or_request(&e.path, e.modified_secs, e.size)
+                } else {
+                    None
+                };
+
+                if let Some((slot, tw, th)) = thumb {
                     let scale = (icon_sz / tw.max(th).max(1) as f32).min(1.0);
                     let dw = tw as f32 * scale;
                     let dh = th as f32 * scale;
@@ -1962,32 +2106,31 @@ impl OpenFilesApp {
                         h: dh,
                         u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
                         r: 1.0, g: 1.0, b: 1.0,
-                        a: if entry.is_hidden { 0.72 } else { 1.0 },
+                        a: alpha,
                         mode: 1,
                         tex_slot: slot,
-                        corner_radius: 6.0,
+                        corner_radius: 3.0,
                         _pad: 0.0,
                         clip_x: clip[0], clip_y: clip[1], clip_w: clip[2], clip_h: clip[3],
                     }));
                 } else {
-                    let icon = IconBank::icon_for_category(entry.category);
-                    let mut tint = if entry.is_dir {
+                    let e = &self.entries[idx];
+                    let icon = IconBank::icon_for_category(e.category);
+                    let tint = if e.is_dir {
                         pal.folder_color
-                    } else if entry.is_executable {
+                    } else if e.is_executable {
                         pal.exe_color
                     } else {
                         pal.file_color
                     };
-                    if entry.is_hidden {
-                        tint = tint.with_alpha(0.6);
-                    }
-                    self.icons.draw(&mut self.draw_cmds, icon, ix, iy, icon_sz, tint, clip);
+                    self.icons.draw(&mut self.draw_cmds, icon, ix, iy, icon_sz, tint.with_alpha(alpha), clip);
                 }
 
-                let label = self.text.truncate_ellipsis(TextStyle::UiSmall, &entry.name, tile_w - 14.0);
-                let lw = self.text.measure(TextStyle::UiSmall, &label);
-                let tc = if entry.is_hidden { pal.text_secondary } else { pal.text_primary };
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &label, x + (tile_w - lw) * 0.5, iy + icon_sz + 8.0, tc, clip);
+                let name_ref = &self.entries[idx].name;
+                let max_lbl_w = tile_w - 10.0;
+                let lw = self.text.measure_truncated(TextStyle::UiSmall, name_ref, max_lbl_w);
+                let tc = if is_hidden || is_cut { pal.text_secondary } else { pal.text_primary };
+                self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, name_ref, x + (tile_w - lw) * 0.5, iy + icon_sz + 6.0, max_lbl_w, tc, clip);
 
                 self.hit_boxes.push(HitBox {
                     rect: r,
@@ -2000,17 +2143,16 @@ impl OpenFilesApp {
 
     fn render_list_view(&mut self, area: Rect, pal: &ThemePalette) {
         let clip = area.as_clip();
-        let row_h = 30.0;
-        let pad = 10.0;
+        let row_h = 26.0;
+        let pad = 8.0;
         self.content_height = pad * 2.0 + self.entries.len() as f32 * row_h;
 
         let first = ((self.scroll_y - pad) / row_h).floor().max(0.0) as usize;
         let last = (((self.scroll_y + area.h) / row_h).ceil() as usize + 1).min(self.entries.len());
 
         for idx in first..last {
-            let entry = self.entries[idx].clone();
             let y = area.y + pad + idx as f32 * row_h - self.scroll_y;
-            let r = Rect::new(area.x + 8.0, y, area.w - 22.0, row_h - 2.0);
+            let r = Rect::new(area.x + 6.0, y, area.w - 18.0, row_h - 2.0);
             let is_sel = self.selected.contains(&idx);
             let hov = r.contains(self.mouse_x, self.mouse_y);
 
@@ -2021,18 +2163,19 @@ impl OpenFilesApp {
             } else {
                 Color::rgba(0, 0, 0, 0.0)
             };
-            self.push_rect(r, bg, if is_sel { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) }, 6.0, if is_sel { 1.0 } else { 0.0 }, 0.0, clip);
+            self.push_rect(r, bg, if is_sel { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) }, 3.0, if is_sel { 1.0 } else { 0.0 }, 0.0, clip);
 
-            let icon = IconBank::icon_for_category(entry.category);
-            let tint = if entry.is_dir { pal.folder_color } else if entry.is_executable { pal.exe_color } else { pal.file_color };
-            self.icons.draw(&mut self.draw_cmds, icon, r.x + 10.0, r.y + 5.0, 18.0, tint, clip);
+            let is_cut = self.is_cut_path(&self.entries[idx].path);
+            let e = &self.entries[idx];
+            let alpha = if is_cut { 0.45 } else if e.is_hidden { 0.65 } else { 1.0 };
+            let icon = IconBank::icon_for_category(e.category);
+            let tint = if e.is_dir { pal.folder_color } else if e.is_executable { pal.exe_color } else { pal.file_color };
+            self.icons.draw(&mut self.draw_cmds, icon, r.x + 8.0, r.y + 3.0, 18.0, tint.with_alpha(alpha), clip);
 
-            let sz_txt = if entry.is_dir { "--".to_string() } else { filesystem::format_size(entry.size) };
-            let sz_w = self.text.measure(TextStyle::UiSmall, &sz_txt);
-            let name_txt = self.text.truncate_ellipsis(TextStyle::UiBody, &entry.name, (r.w - sz_w - 64.0).max(80.0));
-            let tc = if entry.is_hidden { pal.text_secondary } else { pal.text_primary };
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &name_txt, r.x + 36.0, r.y + 5.0, tc, clip);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &sz_txt, r.x + r.w - sz_w - 12.0, r.y + 7.0, pal.text_muted, clip);
+            let sz_w = self.text.measure(TextStyle::UiSmall, &e.size_label);
+            let tc = if e.is_hidden || is_cut { pal.text_secondary } else { pal.text_primary };
+            self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiBody, &e.name, r.x + 32.0, r.y + 4.0, (r.w - sz_w - 56.0).max(80.0), tc, clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &e.size_label, r.x + r.w - sz_w - 10.0, r.y + 5.0, pal.text_muted, clip);
 
             self.hit_boxes.push(HitBox {
                 rect: r,
@@ -2044,15 +2187,15 @@ impl OpenFilesApp {
 
     fn render_details_view(&mut self, area: Rect, pal: &ThemePalette) {
         let clip = area.as_clip();
-        let hdr_h = 30.0;
-        let row_h = 28.0;
+        let hdr_h = 26.0;
+        let row_h = 25.0;
 
         // Column positions
-        let name_x = area.x + 16.0;
-        let perm_x = (area.x + area.w - 110.0).max(area.x + 320.0);
-        let mod_x = (perm_x - 140.0).max(area.x + 260.0);
-        let type_x = (mod_x - 110.0).max(area.x + 220.0);
-        let size_x = (type_x - 90.0).max(area.x + 170.0);
+        let name_x = area.x + 14.0;
+        let perm_x = (area.x + area.w - 104.0).max(area.x + 320.0);
+        let mod_x = (perm_x - 138.0).max(area.x + 260.0);
+        let type_x = (mod_x - 106.0).max(area.x + 220.0);
+        let size_x = (type_x - 86.0).max(area.x + 170.0);
 
         // Header bar
         let hdr_r = Rect::new(area.x, area.y, area.w, hdr_h);
@@ -2061,19 +2204,19 @@ impl OpenFilesApp {
 
         let cols = [
             (name_x, (size_x - name_x).max(80.0), "Name", Some(SortKey::Name)),
-            (size_x, 86.0, "Size", Some(SortKey::Size)),
-            (type_x, 106.0, "Type", Some(SortKey::Type)),
-            (mod_x, 136.0, "Modified", Some(SortKey::Modified)),
-            (perm_x, 100.0, "Permissions", None),
+            (size_x, 82.0, "Size", Some(SortKey::Size)),
+            (type_x, 102.0, "Type", Some(SortKey::Type)),
+            (mod_x, 134.0, "Modified", Some(SortKey::Modified)),
+            (perm_x, 96.0, "Permissions", None),
         ];
         for (cx, cw, lbl, sk) in cols {
-            let cr = Rect::new(cx - 4.0, area.y + 2.0, cw, hdr_h - 4.0);
-            let active_lbl = if sk == Some(self.sort_key) {
-                format!("{} {}", lbl, if self.sort_asc { "▲" } else { "▼" })
+            let cr = Rect::new(cx - 4.0, area.y + 1.0, cw, hdr_h - 2.0);
+            if sk == Some(self.sort_key) {
+                let active_lbl = format!("{} {}", lbl, if self.sort_asc { "▲" } else { "▼" });
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &active_lbl, cx, area.y + 6.0, pal.text_secondary, clip);
             } else {
-                lbl.to_string()
-            };
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &active_lbl, cx, area.y + 7.0, pal.text_secondary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, lbl, cx, area.y + 6.0, pal.text_secondary, clip);
+            }
             if let Some(key) = sk {
                 self.hit_boxes.push(HitBox {
                     rect: cr,
@@ -2085,15 +2228,14 @@ impl OpenFilesApp {
 
         let body = Rect::new(area.x, area.y + hdr_h, area.w, (area.h - hdr_h).max(40.0));
         let bclip = body.as_clip();
-        self.content_height = hdr_h + 10.0 + self.entries.len() as f32 * row_h;
+        self.content_height = hdr_h + 8.0 + self.entries.len() as f32 * row_h;
 
         let first = (self.scroll_y / row_h).floor().max(0.0) as usize;
         let last = (((self.scroll_y + body.h) / row_h).ceil() as usize + 1).min(self.entries.len());
 
         for idx in first..last {
-            let entry = self.entries[idx].clone();
-            let y = body.y + 4.0 + idx as f32 * row_h - self.scroll_y;
-            let r = Rect::new(area.x + 6.0, y, area.w - 18.0, row_h - 2.0);
+            let y = body.y + 3.0 + idx as f32 * row_h - self.scroll_y;
+            let r = Rect::new(area.x + 4.0, y, area.w - 14.0, row_h - 1.0);
             let is_sel = self.selected.contains(&idx);
             let hov = r.contains(self.mouse_x, self.mouse_y);
 
@@ -2102,26 +2244,25 @@ impl OpenFilesApp {
             } else if hov {
                 pal.bg_hover
             } else if idx % 2 == 1 {
-                pal.bg_card.with_alpha(0.35)
+                pal.bg_card.with_alpha(0.32)
             } else {
                 Color::rgba(0, 0, 0, 0.0)
             };
-            self.push_rect(r, bg, if is_sel { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) }, 5.0, if is_sel { 1.0 } else { 0.0 }, 0.0, bclip);
+            self.push_rect(r, bg, if is_sel { pal.border_accent } else { Color::rgba(0, 0, 0, 0.0) }, 2.0, if is_sel { 1.0 } else { 0.0 }, 0.0, bclip);
 
-            let icon = IconBank::icon_for_category(entry.category);
-            let tint = if entry.is_dir { pal.folder_color } else if entry.is_executable { pal.exe_color } else { pal.file_color };
-            self.icons.draw(&mut self.draw_cmds, icon, name_x, r.y + 5.0, 16.0, tint, bclip);
+            let is_cut = self.is_cut_path(&self.entries[idx].path);
+            let e = &self.entries[idx];
+            let alpha = if is_cut { 0.45 } else if e.is_hidden { 0.65 } else { 1.0 };
+            let icon = IconBank::icon_for_category(e.category);
+            let tint = if e.is_dir { pal.folder_color } else if e.is_executable { pal.exe_color } else { pal.file_color };
+            self.icons.draw(&mut self.draw_cmds, icon, name_x, r.y + 4.0, 16.0, tint.with_alpha(alpha), bclip);
 
-            let name_txt = self.text.truncate_ellipsis(TextStyle::UiSmall, &entry.name, (size_x - name_x - 32.0).max(60.0));
-            let tc = if entry.is_hidden { pal.text_secondary } else { pal.text_primary };
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &name_txt, name_x + 24.0, r.y + 6.0, tc, bclip);
-
-            let sz = if entry.is_dir { "--".to_string() } else { filesystem::format_size(entry.size) };
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &sz, size_x, r.y + 6.0, pal.text_secondary, bclip);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, entry.category.type_label(), type_x, r.y + 6.0, pal.text_secondary, bclip);
-            let ts = filesystem::format_timestamp(entry.modified_secs);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &ts, mod_x, r.y + 6.0, pal.text_secondary, bclip);
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::MonoSmall, &entry.permissions_rwx, perm_x, r.y + 6.0, pal.text_muted, bclip);
+            let tc = if e.is_hidden || is_cut { pal.text_secondary } else { pal.text_primary };
+            self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, &e.name, name_x + 22.0, r.y + 5.0, (size_x - name_x - 30.0).max(60.0), tc, bclip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &e.size_label, size_x, r.y + 5.0, pal.text_secondary, bclip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, e.category.type_label(), type_x, r.y + 5.0, pal.text_secondary, bclip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &e.modified_label, mod_x, r.y + 5.0, pal.text_secondary, bclip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::MonoSmall, &e.permissions_rwx, perm_x, r.y + 5.0, pal.text_muted, bclip);
 
             self.hit_boxes.push(HitBox {
                 rect: r,
@@ -2136,32 +2277,31 @@ impl OpenFilesApp {
         self.push_rect(pane, pal.bg_sidebar, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
         self.push_rect(Rect::new(pane.x, pane.y, 1.0, pane.h), pal.border_subtle, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
 
-        let mut y = pane.y + 14.0;
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "PREVIEW", pane.x + 14.0, y, pal.text_muted, clip);
-        y += 26.0;
+        let mut y = pane.y + 12.0;
+        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Information", pane.x + 12.0, y, pal.text_muted, clip);
+        y += 24.0;
 
         let current_preview = self.previews.current.clone();
         match &current_preview {
             PreviewContent::None => {
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Select a file to preview", pane.x + 14.0, y, pal.text_muted, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Select a file to preview", pane.x + 12.0, y, pal.text_muted, clip);
             }
             PreviewContent::Loading(_) => {
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Loading preview...", pane.x + 14.0, y, pal.text_secondary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, "Loading preview...", pane.x + 12.0, y, pal.text_secondary, clip);
             }
             PreviewContent::Image { path, .. } => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let t = self.text.truncate_ellipsis(TextStyle::UiBody, &name, pane.w - 28.0);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &t, pane.x + 14.0, y, pal.text_primary, clip);
-                y += 28.0;
+                self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiBody, &name, pane.x + 12.0, y, pane.w - 24.0, pal.text_primary, clip);
+                y += 24.0;
                 if self.previews.gpu_tex_slot > 0 {
                     let (iw, ih) = self.previews.gpu_tex_size;
-                    let max_w = pane.w - 28.0;
-                    let max_h = (pane.h - 100.0).max(120.0);
+                    let max_w = pane.w - 24.0;
+                    let max_h = (pane.h - 96.0).max(120.0);
                     let sc = (max_w / iw.max(1) as f32).min(max_h / ih.max(1) as f32).min(1.0);
                     let dw = iw as f32 * sc;
                     let dh = ih as f32 * sc;
                     self.draw_cmds.push(DrawCmd::tex(TexCmd {
-                        x: pane.x + 14.0 + (max_w - dw) * 0.5,
+                        x: pane.x + 12.0 + (max_w - dw) * 0.5,
                         y,
                         w: dw,
                         h: dh,
@@ -2169,7 +2309,7 @@ impl OpenFilesApp {
                         r: 1.0, g: 1.0, b: 1.0, a: 1.0,
                         mode: 1,
                         tex_slot: self.previews.gpu_tex_slot,
-                        corner_radius: 8.0,
+                        corner_radius: 3.0,
                         _pad: 0.0,
                         clip_x: clip[0], clip_y: clip[1], clip_w: clip[2], clip_h: clip[3],
                     }));
@@ -2177,19 +2317,17 @@ impl OpenFilesApp {
             }
             PreviewContent::Text { path, lines, truncated } => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let t = self.text.truncate_ellipsis(TextStyle::UiBody, &name, pane.w - 28.0);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &t, pane.x + 14.0, y, pal.text_primary, clip);
-                y += 26.0;
-                let box_r = Rect::new(pane.x + 12.0, y, pane.w - 24.0, (pane.y + pane.h - y - 14.0).max(80.0));
-                self.push_rect(box_r, pal.bg_input, pal.border_subtle, 8.0, 1.0, 0.0, clip);
+                self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiBody, &name, pane.x + 12.0, y, pane.w - 24.0, pal.text_primary, clip);
+                y += 24.0;
+                let box_r = Rect::new(pane.x + 10.0, y, pane.w - 20.0, (pane.y + pane.h - y - 12.0).max(80.0));
+                self.push_rect(box_r, pal.bg_input, pal.border_subtle, 3.0, 1.0, 0.0, clip);
                 let tclip = [box_r.x + 8.0, box_r.y + 8.0, box_r.w - 16.0, box_r.h - 16.0];
                 let mut ly = box_r.y + 8.0;
                 for line in lines {
                     if ly > box_r.y + box_r.h - 18.0 {
                         break;
                     }
-                    let lt = self.text.truncate_ellipsis(TextStyle::MonoSmall, line, tclip[2]);
-                    self.text.draw_text(&mut self.draw_cmds, TextStyle::MonoSmall, &lt, tclip[0], ly, pal.text_secondary, tclip);
+                    self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::MonoSmall, line, tclip[0], ly, tclip[2], pal.text_secondary, tclip);
                     ly += 16.0;
                 }
                 if *truncated && ly < box_r.y + box_r.h - 14.0 {
@@ -2198,30 +2336,26 @@ impl OpenFilesApp {
             }
             PreviewContent::DocumentSummary { path, header, extracted_lines } => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let t = self.text.truncate_ellipsis(TextStyle::UiBody, &name, pane.w - 28.0);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &t, pane.x + 14.0, y, pal.text_primary, clip);
+                self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiBody, &name, pane.x + 12.0, y, pane.w - 24.0, pal.text_primary, clip);
                 y += 22.0;
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, header, pane.x + 14.0, y, pal.accent, clip);
-                y += 24.0;
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, header, pane.x + 12.0, y, pal.accent, clip);
+                y += 22.0;
                 for line in extracted_lines {
                     if y > pane.y + pane.h - 20.0 {
                         break;
                     }
-                    let lt = self.text.truncate_ellipsis(TextStyle::UiSmall, line, pane.w - 28.0);
-                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &lt, pane.x + 14.0, y, pal.text_secondary, clip);
+                    self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, line, pane.x + 12.0, y, pane.w - 24.0, pal.text_secondary, clip);
                     y += 17.0;
                 }
             }
             PreviewContent::InfoOnly { path, details } => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let t = self.text.truncate_ellipsis(TextStyle::UiBody, &name, pane.w - 28.0);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &t, pane.x + 14.0, y, pal.text_primary, clip);
-                y += 28.0;
+                self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiBody, &name, pane.x + 12.0, y, pane.w - 24.0, pal.text_primary, clip);
+                y += 24.0;
                 for (k, v) in details {
-                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, k, pane.x + 14.0, y, pal.text_muted, clip);
-                    let vt = self.text.truncate_ellipsis(TextStyle::UiSmall, v, pane.w - 110.0);
-                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &vt, pane.x + 104.0, y, pal.text_primary, clip);
-                    y += 22.0;
+                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, k, pane.x + 12.0, y, pal.text_muted, clip);
+                    self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, v, pane.x + 98.0, y, pane.w - 108.0, pal.text_primary, clip);
+                    y += 20.0;
                 }
             }
         }
@@ -2232,12 +2366,11 @@ impl OpenFilesApp {
         self.push_rect(bar, pal.bg_statusbar, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
         self.push_rect(Rect::new(bar.x, bar.y, bar.w, 1.0), pal.border_subtle, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
 
-        let total = self.entries.len();
         let sel_count = self.selected.len();
         let left_info = if let Some((toast, _)) = &self.status_toast {
             toast.clone()
         } else if self.search_scanning {
-            format!("Searching... {} matches ({} scanned)", total, self.search_scanned_count)
+            format!("Searching... {} matches ({} scanned)", self.entries.len(), self.search_scanned_count)
         } else if sel_count > 0 {
             let sel_bytes: u64 = self
                 .selected
@@ -2247,32 +2380,56 @@ impl OpenFilesApp {
                 .map(|e| e.size)
                 .sum();
             format!(
-                "{total} item(s)  |  {sel_count} selected ({})",
+                "{sel_count} selected ({})",
                 filesystem::format_size(sel_bytes)
             )
         } else {
-            format!("{total} item(s)")
+            let mut folders = 0usize;
+            let mut files = 0usize;
+            let mut total_bytes = 0u64;
+            for e in &self.entries {
+                if e.is_dir {
+                    folders += 1;
+                } else {
+                    files += 1;
+                    total_bytes += e.size;
+                }
+            }
+            format!(
+                "{folders} folder{}, {files} file{} ({})",
+                if folders == 1 { "" } else { "s" },
+                if files == 1 { "" } else { "s" },
+                filesystem::format_size(total_bytes)
+            )
         };
 
-        let y = bar.y + 7.0;
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &left_info, bar.x + 14.0, y, pal.text_secondary, clip);
+        let y = bar.y + 5.0;
+        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &left_info, bar.x + 12.0, y, pal.text_secondary, clip);
+
+        let clip_tag = if !self.clipboard_paths.is_empty() {
+            match self.clipboard_mode {
+                Some(ClipboardMode::Cut) => format!("  |  {} cut", self.clipboard_paths.len()),
+                _ => format!("  |  {} copied", self.clipboard_paths.len()),
+            }
+        } else {
+            String::new()
+        };
 
         let right_info = format!(
-            "{}  |  {}  |  {} View{}",
+            "{}  |  {}  |  {} View{}{}",
             self.nav.current.display_path(),
             pal.kind.label(),
             self.config.view_mode.label(),
-            if self.config.show_hidden { "  |  Hidden: On" } else { "" }
+            if self.config.show_hidden { "  |  Hidden" } else { "" },
+            clip_tag,
         );
-        let rw = self.text.measure(TextStyle::UiSmall, &right_info);
-        let max_rw = (bar.w - 280.0).max(160.0);
-        let disp_r = self.text.truncate_ellipsis(TextStyle::UiSmall, &right_info, max_rw);
-        let final_rw = rw.min(max_rw);
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &disp_r, bar.x + bar.w - final_rw - 14.0, y, pal.text_muted, clip);
+        let max_rw = (bar.w - 300.0).max(140.0);
+        let final_rw = self.text.measure_truncated(TextStyle::UiSmall, &right_info, max_rw);
+        self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, &right_info, bar.x + bar.w - final_rw - 12.0, y, max_rw, pal.text_muted, clip);
     }
 
     fn render_main_menu(&mut self, win_w: f32, top_y: f32, pal: &ThemePalette) {
-        let mw = 230.0;
+        let mw = 228.0;
         let entries = [
             ("New Window", Some("Ctrl+N"), MenuCmd::NewWindowHere),
             ("New Folder", Some("Ctrl+Shift+N"), MenuCmd::NewFolder),
@@ -2286,78 +2443,75 @@ impl OpenFilesApp {
             ("Empty Trash", None, MenuCmd::EmptyTrash),
             ("About & Shortcuts", None, MenuCmd::ShowAbout),
         ];
-        let mh = 12.0 + entries.len() as f32 * 30.0;
-        let r = Rect::new(win_w - mw - 12.0, top_y + 4.0, mw, mh);
+        let mh = 8.0 + entries.len() as f32 * 27.0;
+        let r = Rect::new(win_w - mw - 8.0, top_y + 2.0, mw, mh);
         let clip = [0.0, 0.0, win_w, 2000.0];
-        self.push_rect(r, pal.shadow, Color::rgba(0, 0, 0, 0.0), 10.0, 0.0, 14.0, clip);
-        self.push_rect(r, pal.bg_popover, pal.border_strong, 10.0, 1.0, 0.0, clip);
+        self.push_rect(r, pal.bg_popover, pal.border_strong, 4.0, 1.0, 2.0, clip);
 
-        let mut y = r.y + 6.0;
+        let mut y = r.y + 4.0;
         for (lbl, sc, cmd) in entries {
-            let ir = Rect::new(r.x + 6.0, y, mw - 12.0, 28.0);
+            let ir = Rect::new(r.x + 4.0, y, mw - 8.0, 25.0);
             if ir.contains(self.mouse_x, self.mouse_y) {
-                self.push_rect(ir, pal.bg_hover, Color::rgba(0, 0, 0, 0.0), 6.0, 0.0, 0.0, clip);
+                self.push_rect(ir, pal.bg_hover, Color::rgba(0, 0, 0, 0.0), 2.0, 0.0, 0.0, clip);
             }
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, lbl, ir.x + 10.0, ir.y + 7.0, pal.text_primary, clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, lbl, ir.x + 8.0, ir.y + 5.0, pal.text_primary, clip);
             if let Some(shortcut) = sc {
                 let sw = self.text.measure(TextStyle::UiSmall, shortcut);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, shortcut, ir.x + ir.w - sw - 8.0, ir.y + 7.0, pal.text_muted, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, shortcut, ir.x + ir.w - sw - 8.0, ir.y + 5.0, pal.text_muted, clip);
             }
             self.hit_boxes.push(HitBox {
                 rect: ir,
                 action: HitAction::MenuCommand(cmd),
                 cursor: OF_CURSOR_POINTER,
             });
-            y += 30.0;
+            y += 27.0;
         }
     }
 
     fn render_context_menu(&mut self, win_w: f32, win_h: f32, cm: &ContextMenuState, pal: &ThemePalette) {
-        let mw = 220.0;
-        let mh = 12.0 + cm.items.len() as f32 * 28.0;
-        let x = cm.x.min(win_w - mw - 8.0).max(8.0);
-        let y = cm.y.min(win_h - mh - 8.0).max(8.0);
+        let mw = 216.0;
+        let mh = 8.0 + cm.items.len() as f32 * 26.0;
+        let x = cm.x.min(win_w - mw - 6.0).max(6.0);
+        let y = cm.y.min(win_h - mh - 6.0).max(6.0);
         let r = Rect::new(x, y, mw, mh);
         let clip = [0.0, 0.0, win_w, win_h];
 
-        self.push_rect(r, pal.shadow, Color::rgba(0, 0, 0, 0.0), 10.0, 0.0, 14.0, clip);
-        self.push_rect(r, pal.bg_popover, pal.border_strong, 10.0, 1.0, 0.0, clip);
+        self.push_rect(r, pal.bg_popover, pal.border_strong, 4.0, 1.0, 2.0, clip);
 
-        let mut iy = r.y + 6.0;
+        let mut iy = r.y + 4.0;
         for (lbl, sc, cmd, danger) in &cm.items {
-            let ir = Rect::new(r.x + 6.0, iy, mw - 12.0, 26.0);
+            let ir = Rect::new(r.x + 4.0, iy, mw - 8.0, 24.0);
             if ir.contains(self.mouse_x, self.mouse_y) {
-                self.push_rect(ir, pal.bg_hover, Color::rgba(0, 0, 0, 0.0), 6.0, 0.0, 0.0, clip);
+                self.push_rect(ir, pal.bg_hover, Color::rgba(0, 0, 0, 0.0), 2.0, 0.0, 0.0, clip);
             }
             let tc = if *danger { pal.danger } else { pal.text_primary };
-            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, lbl, ir.x + 10.0, ir.y + 6.0, tc, clip);
+            self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, lbl, ir.x + 8.0, ir.y + 5.0, tc, clip);
             if let Some(shortcut) = sc {
                 let sw = self.text.measure(TextStyle::UiSmall, shortcut);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, shortcut, ir.x + ir.w - sw - 8.0, ir.y + 6.0, pal.text_muted, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, shortcut, ir.x + ir.w - sw - 8.0, ir.y + 5.0, pal.text_muted, clip);
             }
             self.hit_boxes.push(HitBox {
                 rect: ir,
                 action: HitAction::MenuCommand(*cmd),
                 cursor: OF_CURSOR_POINTER,
             });
-            iy += 28.0;
+            iy += 26.0;
         }
     }
 
     fn render_modal(&mut self, win_w: f32, win_h: f32, modal: &ModalState, pal: &ThemePalette) {
         let clip = [0.0, 0.0, win_w, win_h];
         // Dim scrim
-        self.push_rect(Rect::new(0.0, 0.0, win_w, win_h), Color::rgba(0, 0, 0, 0.48), Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
+        self.push_rect(Rect::new(0.0, 0.0, win_w, win_h), Color::rgba(0, 0, 0, 0.45), Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, clip);
 
         let (mw, mh) = match modal {
-            ModalState::Properties(_) => (440.0, 320.0),
-            ModalState::About => (480.0, 360.0),
-            ModalState::ConflictPrompt { .. } => (460.0, 220.0),
-            _ => (400.0, 178.0),
+            ModalState::Properties(_) => (440.0, 310.0),
+            ModalState::About => (480.0, 345.0),
+            ModalState::ConflictPrompt { .. } => (460.0, 200.0),
+            _ => (390.0, 168.0),
         };
         let box_r = Rect::new((win_w - mw) * 0.5, (win_h - mh) * 0.45, mw, mh);
-        self.push_rect(box_r, pal.shadow, Color::rgba(0, 0, 0, 0.0), 12.0, 0.0, 18.0, clip);
-        self.push_rect(box_r, pal.bg_popover, pal.border_strong, 12.0, 1.0, 0.0, clip);
+        self.push_rect(box_r, pal.bg_popover, pal.border_strong, 4.0, 1.0, 4.0, clip);
 
         match modal {
             ModalState::NewFolder(inp) | ModalState::NewFile(inp) | ModalState::Rename { input: inp, .. } => {
@@ -2366,17 +2520,17 @@ impl OpenFilesApp {
                     ModalState::NewFile(_) => "Create Empty File",
                     _ => "Rename Item",
                 };
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, title, box_r.x + 20.0, box_r.y + 18.0, pal.text_primary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, title, box_r.x + 18.0, box_r.y + 16.0, pal.text_primary, clip);
 
-                let ir = Rect::new(box_r.x + 20.0, box_r.y + 62.0, box_r.w - 40.0, 36.0);
-                self.push_rect(ir, pal.bg_input, pal.border_accent, 8.0, 1.2, 0.0, clip);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &inp.text, ir.x + 10.0, ir.y + 9.0, pal.text_primary, ir.as_clip());
+                let ir = Rect::new(box_r.x + 18.0, box_r.y + 54.0, box_r.w - 36.0, 32.0);
+                self.push_rect(ir, pal.bg_input, pal.border_accent, 3.0, 1.0, 0.0, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &inp.text, ir.x + 8.0, ir.y + 7.0, pal.text_primary, ir.as_clip());
                 let pre = &inp.text[..inp.cursor.min(inp.text.len())];
-                let cx = ir.x + 10.0 + self.text.measure(TextStyle::UiBody, pre);
-                self.push_rect(Rect::new(cx, ir.y + 8.0, 1.5, 20.0), pal.accent, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, ir.as_clip());
+                let cx = ir.x + 8.0 + self.text.measure(TextStyle::UiBody, pre);
+                self.push_rect(Rect::new(cx, ir.y + 6.0, 1.5, 19.0), pal.accent, Color::rgba(0, 0, 0, 0.0), 0.0, 0.0, 0.0, ir.as_clip());
 
-                self.render_modal_button(Rect::new(box_r.x + box_r.w - 196.0, box_r.y + box_r.h - 50.0, 82.0, 32.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
-                self.render_modal_button(Rect::new(box_r.x + box_r.w - 104.0, box_r.y + box_r.h - 50.0, 84.0, 32.0), "Confirm", true, false, HitAction::ModalConfirm, pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + box_r.w - 188.0, box_r.y + box_r.h - 46.0, 80.0, 28.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + box_r.w - 98.0, box_r.y + box_r.h - 46.0, 80.0, 28.0), "Confirm", true, false, HitAction::ModalConfirm, pal, clip);
             }
             ModalState::ConfirmDelete { paths, permanent } => {
                 let title = if *permanent { "Delete Permanently?" } else { "Move to Trash?" };
@@ -2386,12 +2540,12 @@ impl OpenFilesApp {
                     paths.len(),
                     if *permanent { " This cannot be undone." } else { " to Trash?" }
                 );
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, title, box_r.x + 20.0, box_r.y + 20.0, pal.text_primary, clip);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &msg, box_r.x + 20.0, box_r.y + 64.0, pal.text_secondary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, title, box_r.x + 18.0, box_r.y + 18.0, pal.text_primary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &msg, box_r.x + 18.0, box_r.y + 56.0, pal.text_secondary, clip);
 
-                self.render_modal_button(Rect::new(box_r.x + box_r.w - 204.0, box_r.y + box_r.h - 50.0, 84.0, 32.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + box_r.w - 196.0, box_r.y + box_r.h - 46.0, 80.0, 28.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
                 self.render_modal_button(
-                    Rect::new(box_r.x + box_r.w - 110.0, box_r.y + box_r.h - 50.0, 90.0, 32.0),
+                    Rect::new(box_r.x + box_r.w - 106.0, box_r.y + box_r.h - 46.0, 88.0, 28.0),
                     if *permanent { "Delete" } else { "Trash" },
                     true,
                     true,
@@ -2401,68 +2555,66 @@ impl OpenFilesApp {
                 );
             }
             ModalState::ConfirmEmptyTrash => {
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "Empty Trash?", box_r.x + 20.0, box_r.y + 20.0, pal.text_primary, clip);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "All items in Trash will be permanently deleted.", box_r.x + 20.0, box_r.y + 64.0, pal.text_secondary, clip);
-                self.render_modal_button(Rect::new(box_r.x + box_r.w - 204.0, box_r.y + box_r.h - 50.0, 84.0, 32.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
-                self.render_modal_button(Rect::new(box_r.x + box_r.w - 110.0, box_r.y + box_r.h - 50.0, 90.0, 32.0), "Empty", true, true, HitAction::ModalConfirm, pal, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "Empty Trash?", box_r.x + 18.0, box_r.y + 18.0, pal.text_primary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, "All items in Trash will be permanently deleted.", box_r.x + 18.0, box_r.y + 56.0, pal.text_secondary, clip);
+                self.render_modal_button(Rect::new(box_r.x + box_r.w - 196.0, box_r.y + box_r.h - 46.0, 80.0, 28.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + box_r.w - 106.0, box_r.y + box_r.h - 46.0, 88.0, 28.0), "Empty", true, true, HitAction::ModalConfirm, pal, clip);
             }
             ModalState::ConflictPrompt { conflict_sample, .. } => {
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "File Already Exists", box_r.x + 20.0, box_r.y + 20.0, pal.text_primary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "File Already Exists", box_r.x + 18.0, box_r.y + 18.0, pal.text_primary, clip);
                 let name = conflict_sample.1.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let msg = format!("Destination '{}' already exists. Choose an action:", name);
-                let mt = self.text.truncate_ellipsis(TextStyle::UiBody, &msg, box_r.w - 40.0);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiBody, &mt, box_r.x + 20.0, box_r.y + 62.0, pal.text_secondary, clip);
+                self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiBody, &msg, box_r.x + 18.0, box_r.y + 56.0, box_r.w - 36.0, pal.text_secondary, clip);
 
-                let by = box_r.y + box_r.h - 50.0;
-                self.render_modal_button(Rect::new(box_r.x + 20.0, by, 84.0, 32.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
-                self.render_modal_button(Rect::new(box_r.x + 150.0, by, 80.0, 32.0), "Skip", false, false, HitAction::ModalConflictChoice(ConflictAction::Skip), pal, clip);
-                self.render_modal_button(Rect::new(box_r.x + 240.0, by, 96.0, 32.0), "Keep Both", true, false, HitAction::ModalConflictChoice(ConflictAction::KeepBoth), pal, clip);
-                self.render_modal_button(Rect::new(box_r.x + 346.0, by, 94.0, 32.0), "Overwrite", false, true, HitAction::ModalConflictChoice(ConflictAction::Overwrite), pal, clip);
+                let by = box_r.y + box_r.h - 46.0;
+                self.render_modal_button(Rect::new(box_r.x + 18.0, by, 80.0, 28.0), "Cancel", false, false, HitAction::ModalCancel, pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + 150.0, by, 76.0, 28.0), "Skip", false, false, HitAction::ModalConflictChoice(ConflictAction::Skip), pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + 236.0, by, 96.0, 28.0), "Keep Both", true, false, HitAction::ModalConflictChoice(ConflictAction::KeepBoth), pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + 342.0, by, 96.0, 28.0), "Overwrite", false, true, HitAction::ModalConflictChoice(ConflictAction::Overwrite), pal, clip);
             }
             ModalState::Properties(entry) => {
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "Properties & Permissions", box_r.x + 20.0, box_r.y + 18.0, pal.text_primary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "Properties & Permissions", box_r.x + 18.0, box_r.y + 16.0, pal.text_primary, clip);
                 let rows = [
                     ("Name", entry.name.clone()),
                     ("Type", entry.category.type_label().to_string()),
                     ("Location", entry.path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
-                    ("Size", if entry.is_dir { "Directory".into() } else { format!("{} ({} bytes)", filesystem::format_size(entry.size), entry.size) }),
+                    ("Size", if entry.is_dir { "Directory".into() } else { format!("{} ({} bytes)", entry.size_label, entry.size) }),
                     ("Owner", format!("{}:{}", entry.owner, entry.group)),
                     ("Permissions", format!("{}  ({:04o})", entry.permissions_rwx, entry.mode & 0o7777)),
-                    ("Modified", filesystem::format_timestamp(entry.modified_secs)),
+                    ("Modified", entry.modified_label.clone()),
                 ];
-                let mut py = box_r.y + 60.0;
+                let mut py = box_r.y + 54.0;
                 for (k, v) in rows {
-                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, k, box_r.x + 20.0, py, pal.text_muted, clip);
-                    let vt = self.text.truncate_ellipsis(TextStyle::UiSmall, &v, box_r.w - 150.0);
-                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &vt, box_r.x + 124.0, py, pal.text_primary, clip);
-                    py += 26.0;
+                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, k, box_r.x + 18.0, py, pal.text_muted, clip);
+                    self.text.draw_text_truncated(&mut self.draw_cmds, TextStyle::UiSmall, &v, box_r.x + 118.0, py, box_r.w - 140.0, pal.text_primary, clip);
+                    py += 25.0;
                 }
                 if !entry.is_dir {
                     let lbl = if (entry.mode & 0o100) != 0 { "Remove +x" } else { "Make Executable (+x)" };
-                    self.render_modal_button(Rect::new(box_r.x + 20.0, box_r.y + box_r.h - 48.0, 168.0, 32.0), lbl, false, false, HitAction::ModalToggleExecBit, pal, clip);
+                    self.render_modal_button(Rect::new(box_r.x + 18.0, box_r.y + box_r.h - 44.0, 162.0, 28.0), lbl, false, false, HitAction::ModalToggleExecBit, pal, clip);
                 }
-                self.render_modal_button(Rect::new(box_r.x + box_r.w - 100.0, box_r.y + box_r.h - 48.0, 80.0, 32.0), "Close", true, false, HitAction::ModalCancel, pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + box_r.w - 98.0, box_r.y + box_r.h - 44.0, 80.0, 28.0), "Close", true, false, HitAction::ModalCancel, pal, clip);
             }
             ModalState::About => {
                 if let Some(slot) = self.icons.app_icon_slot {
                     self.draw_cmds.push(DrawCmd::tex(TexCmd {
-                        x: box_r.x + 20.0,
-                        y: box_r.y + 20.0,
-                        w: 44.0,
-                        h: 44.0,
+                        x: box_r.x + 18.0,
+                        y: box_r.y + 18.0,
+                        w: 42.0,
+                        h: 42.0,
                         u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
                         r: 1.0, g: 1.0, b: 1.0, a: 1.0,
                         mode: 1,
                         tex_slot: slot,
-                        corner_radius: 8.0,
+                        corner_radius: 4.0,
                         _pad: 0.0,
                         clip_x: clip[0], clip_y: clip[1], clip_w: clip[2], clip_h: clip[3],
                     }));
                 }
-                let tx = if self.icons.app_icon_slot.is_some() { box_r.x + 76.0 } else { box_r.x + 20.0 };
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "OpenFiles 0.1.0", tx, box_r.y + 20.0, pal.text_primary, clip);
+                let tx = if self.icons.app_icon_slot.is_some() { box_r.x + 72.0 } else { box_r.x + 18.0 };
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiTitle, "OpenFiles 0.1.0", tx, box_r.y + 18.0, pal.text_primary, clip);
                 let gpu_line = format!("Vulkan GPU: {}", self.gpu_name);
-                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &gpu_line, tx, box_r.y + 44.0, pal.text_secondary, clip);
+                self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, &gpu_line, tx, box_r.y + 42.0, pal.text_secondary, clip);
 
                 let shortcuts = [
                     "Ctrl+C / Ctrl+X / Ctrl+V : Copy, Cut, Paste",
@@ -2473,12 +2625,12 @@ impl OpenFilesApp {
                     "F2 / Delete / Shift+Del : Rename / Trash / Permanent Delete",
                     "Alt+Left / Alt+Right / Tab : Back / Forward / Preview Pane",
                 ];
-                let mut sy = box_r.y + 84.0;
+                let mut sy = box_r.y + 78.0;
                 for s in shortcuts {
-                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, s, box_r.x + 20.0, sy, pal.text_secondary, clip);
-                    sy += 24.0;
+                    self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, s, box_r.x + 18.0, sy, pal.text_secondary, clip);
+                    sy += 23.0;
                 }
-                self.render_modal_button(Rect::new(box_r.x + box_r.w - 100.0, box_r.y + box_r.h - 48.0, 80.0, 32.0), "Close", true, false, HitAction::ModalCancel, pal, clip);
+                self.render_modal_button(Rect::new(box_r.x + box_r.w - 98.0, box_r.y + box_r.h - 44.0, 80.0, 28.0), "Close", true, false, HitAction::ModalCancel, pal, clip);
             }
         }
     }
@@ -2505,9 +2657,9 @@ impl OpenFilesApp {
         };
         let border = if primary || danger { Color::rgba(0, 0, 0, 0.0) } else { pal.border_subtle };
         let tc = if primary || danger { pal.text_on_accent } else { pal.text_primary };
-        self.push_rect(r, fill, border, 7.0, 1.0, 0.0, clip);
+        self.push_rect(r, fill, border, 3.0, 1.0, 0.0, clip);
         let lw = self.text.measure(TextStyle::UiSmall, label);
-        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, label, r.x + (r.w - lw) * 0.5, r.y + 8.0, tc, clip);
+        self.text.draw_text(&mut self.draw_cmds, TextStyle::UiSmall, label, r.x + (r.w - lw) * 0.5, r.y + 6.0, tc, clip);
         self.hit_boxes.push(HitBox {
             rect: r,
             action,
@@ -2516,8 +2668,50 @@ impl OpenFilesApp {
     }
 }
 
+/// Extract normalized lowercase ASCII shortcut character from an XKB keyboard event.
+/// When Ctrl is held, XKB `utf8` emits ASCII control bytes (`0x03` for Ctrl+C,
+/// `0x16` for Ctrl+V, etc.), so we derive shortcuts from `keysym` first and only
+/// fall back to mapping control bytes `0x01..=0x1a`.
+fn key_shortcut_char(ev: &RawEvent) -> Option<char> {
+    let sym = ev.keysym;
+    if (0x0061..=0x007a).contains(&sym) {
+        return Some((sym as u8) as char);
+    }
+    if (0x0041..=0x005a).contains(&sym) {
+        return Some(((sym as u8) as char).to_ascii_lowercase());
+    }
+    if (0x0030..=0x0039).contains(&sym) {
+        return Some((sym as u8) as char);
+    }
+    if let Some(ch) = ev.utf8_str().chars().next() {
+        let b = ch as u32;
+        if (1..=26).contains(&b) {
+            return Some((b'a' + (b as u8 - 1)) as char);
+        }
+        if ch.is_ascii_alphanumeric() {
+            return Some(ch.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 fn op_is_cut(mode: &Option<ClipboardMode>) -> bool {
     matches!(mode, Some(ClipboardMode::Cut))
+}
+
+fn parse_gnome_copied_files(raw: &str) -> Option<(PendingOpKind, Vec<PathBuf>)> {
+    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mode = lines.next()?;
+    let op = if mode.eq_ignore_ascii_case("cut") {
+        PendingOpKind::Move
+    } else if mode.eq_ignore_ascii_case("copy") {
+        PendingOpKind::Copy
+    } else {
+        return None;
+    };
+    let rest: Vec<&str> = lines.collect();
+    let paths = parse_uri_list(&rest.join("\n"));
+    if paths.is_empty() { None } else { Some((op, paths)) }
 }
 
 fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
@@ -2551,4 +2745,45 @@ fn percent_decode_uri(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_shortcuts_decode_from_keysym_even_when_utf8_is_control_byte() {
+        let mut ev = RawEvent::default();
+        ev.modifiers = OF_MOD_CTRL;
+        ev.keysym = b'c' as u32;
+        ev.utf8_len = 1;
+        ev.utf8[0] = 0x03; // Ctrl+C
+        assert_eq!(key_shortcut_char(&ev), Some('c'));
+
+        ev.keysym = b'V' as u32; // Ctrl+Shift+V or uppercase keysym
+        ev.utf8[0] = 0x16;
+        assert_eq!(key_shortcut_char(&ev), Some('v'));
+
+        ev.keysym = 0;
+        ev.utf8[0] = 0x18; // Ctrl+X fallback
+        assert_eq!(key_shortcut_char(&ev), Some('x'));
+
+        ev.keysym = b'1' as u32;
+        ev.utf8_len = 0;
+        assert_eq!(key_shortcut_char(&ev), Some('1'));
+    }
+
+    #[test]
+    fn parses_gnome_copied_files_copy_and_cut() {
+        let tmp = std::env::temp_dir();
+        let raw_copy = format!("copy\nfile://{}\n", tmp.to_string_lossy());
+        let (op, paths) = parse_gnome_copied_files(&raw_copy).expect("parse copy");
+        assert!(matches!(op, PendingOpKind::Copy));
+        assert_eq!(paths, vec![tmp.clone()]);
+
+        let raw_cut = format!("cut\nfile://{}\n", tmp.to_string_lossy());
+        let (op2, paths2) = parse_gnome_copied_files(&raw_cut).expect("parse cut");
+        assert!(matches!(op2, PendingOpKind::Move));
+        assert_eq!(paths2, vec![tmp]);
+    }
 }

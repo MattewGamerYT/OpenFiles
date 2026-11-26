@@ -1139,7 +1139,8 @@ int vk_backend_render_frame(
     float screen_pc[2] = { logical_w > 0 ? logical_w : (float)vk->swapchain_extent.width / scale,
                            logical_h > 0 ? logical_h : (float)vk->swapchain_extent.height / scale };
 
-    // Record ordered coalesced batches
+    // Record ordered coalesced batches with minimal pipeline/push-constant rebinds
+    int bound_pipe = 0; // 0 = none, 1 = rect, 2 = tex
     uint32_t r_off = 0;
     uint32_t t_off = 0;
     uint32_t i = 0;
@@ -1158,8 +1159,11 @@ int vk_backend_render_frame(
             }
             uint32_t count = r_off - start;
             if (count > 0) {
-                vkCmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->rect_pipeline);
-                vkCmdPushConstants(f->cmd_buf, vk->rect_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(screen_pc), screen_pc);
+                if (bound_pipe != 1) {
+                    vkCmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->rect_pipeline);
+                    vkCmdPushConstants(f->cmd_buf, vk->rect_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(screen_pc), screen_pc);
+                    bound_pipe = 1;
+                }
                 VkDeviceSize vb_off = (VkDeviceSize)start * sizeof(RectInstance);
                 vkCmdBindVertexBuffers(f->cmd_buf, 0, 1, &f->rect_buf, &vb_off);
                 vkCmdDraw(f->cmd_buf, 6, count, 0, 0);
@@ -1179,8 +1183,11 @@ int vk_backend_render_frame(
             }
             uint32_t count = t_off - start;
             if (count > 0 && slot > 0 && slot <= MAX_TEXTURES && vk->textures[slot - 1].in_use) {
-                vkCmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tex_pipeline);
-                vkCmdPushConstants(f->cmd_buf, vk->tex_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(screen_pc), screen_pc);
+                if (bound_pipe != 2) {
+                    vkCmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tex_pipeline);
+                    vkCmdPushConstants(f->cmd_buf, vk->tex_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(screen_pc), screen_pc);
+                    bound_pipe = 2;
+                }
                 vkCmdBindDescriptorSets(
                     f->cmd_buf,
                     VK_PIPELINE_BIND_POINT_GRAPHICS,

@@ -2,6 +2,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 
+#[allow(dead_code)]
 pub const OF_EVENT_NONE: u32 = 0;
 pub const OF_EVENT_RESIZE: u32 = 1;
 pub const OF_EVENT_CLOSE: u32 = 2;
@@ -9,12 +10,14 @@ pub const OF_EVENT_POINTER_MOTION: u32 = 3;
 pub const OF_EVENT_POINTER_BUTTON: u32 = 4;
 pub const OF_EVENT_POINTER_AXIS: u32 = 5;
 pub const OF_EVENT_KEY: u32 = 6;
+#[allow(dead_code)]
 pub const OF_EVENT_FOCUS: u32 = 7;
 pub const OF_EVENT_DND_DROP: u32 = 8;
 
 pub const OF_MOD_SHIFT: u32 = 1 << 0;
 pub const OF_MOD_CTRL: u32 = 1 << 1;
 pub const OF_MOD_ALT: u32 = 1 << 2;
+#[allow(dead_code)]
 pub const OF_MOD_SUPER: u32 = 1 << 3;
 
 pub const OF_BTN_LEFT: u32 = 1;
@@ -26,6 +29,7 @@ pub const OF_BTN_FWD: u32 = 5;
 pub const OF_CURSOR_DEFAULT: u32 = 0;
 pub const OF_CURSOR_POINTER: u32 = 1;
 pub const OF_CURSOR_TEXT: u32 = 2;
+#[allow(dead_code)]
 pub const OF_CURSOR_EW_RESIZE: u32 = 3;
 
 pub const OF_DRAW_RECT: u32 = 0;

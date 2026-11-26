@@ -55,7 +55,9 @@ pub struct FileEntry {
     pub is_symlink: bool,
     pub is_hidden: bool,
     pub size: u64,
+    pub size_label: String,
     pub modified_secs: i64,
+    pub modified_label: String,
     pub mode: u32,
     pub permissions_rwx: String,
     pub owner: String,
@@ -76,6 +78,7 @@ pub struct PlaceEntry {
 pub struct DeviceEntry {
     pub label: String,
     pub mount_point: PathBuf,
+    #[allow(dead_code)]
     pub fs_type: String,
     pub total_bytes: u64,
     pub avail_bytes: u64,
@@ -216,15 +219,52 @@ pub fn is_dot_hidden_name(name: &str) -> bool {
     name.starts_with('.') && name != "." && name != ".."
 }
 
+struct IdNameCache {
+    users: HashMap<u32, String>,
+    groups: HashMap<u32, String>,
+}
+
+impl IdNameCache {
+    fn new() -> Self {
+        Self {
+            users: HashMap::with_capacity(8),
+            groups: HashMap::with_capacity(8),
+        }
+    }
+
+    fn resolve(&mut self, uid: u32, gid: u32) -> (String, String) {
+        let user = self
+            .users
+            .entry(uid)
+            .or_insert_with(|| lookup_owner_group(uid, gid).0)
+            .clone();
+        let group = self
+            .groups
+            .entry(gid)
+            .or_insert_with(|| lookup_owner_group(uid, gid).1)
+            .clone();
+        (user, group)
+    }
+}
+
 pub fn build_file_entry(path: &Path) -> io::Result<FileEntry> {
+    build_file_entry_with_cache(path, None)
+}
+
+fn build_file_entry_with_cache(path: &Path, id_cache: Option<&mut IdNameCache>) -> io::Result<FileEntry> {
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string_lossy().to_string());
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
     let sym_meta = fs::symlink_metadata(path)?;
     let is_symlink = sym_meta.file_type().is_symlink();
-    let meta = fs::metadata(path).unwrap_or(sym_meta);
+    // Avoid redundant second stat syscall on regular files and directories
+    let meta = if is_symlink {
+        fs::metadata(path).unwrap_or(sym_meta)
+    } else {
+        sym_meta
+    };
 
     let is_dir = meta.is_dir();
     let mode = meta.permissions().mode();
@@ -236,9 +276,14 @@ pub fn build_file_entry(path: &Path) -> io::Result<FileEntry> {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    let (owner, group) = lookup_owner_group(meta.uid(), meta.gid());
+    let (owner, group) = match id_cache {
+        Some(cache) => cache.resolve(meta.uid(), meta.gid()),
+        None => lookup_owner_group(meta.uid(), meta.gid()),
+    };
     let permissions_rwx = format_mode_rwx(mode, is_dir, is_symlink);
     let (category, is_executable) = categorize_path(path, is_dir, mode);
+    let size_label = if is_dir { "--".to_string() } else { format_size(size) };
+    let modified_label = format_timestamp(modified_secs);
 
     Ok(FileEntry {
         is_hidden: is_dot_hidden_name(&name),
@@ -247,7 +292,9 @@ pub fn build_file_entry(path: &Path) -> io::Result<FileEntry> {
         is_dir,
         is_symlink,
         size,
+        size_label,
         modified_secs,
+        modified_label,
         mode,
         permissions_rwx,
         owner,
@@ -264,23 +311,46 @@ pub fn load_directory(
     sort_key: SortKey,
     sort_asc: bool,
 ) -> io::Result<Vec<FileEntry>> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(64);
+    let mut id_cache = IdNameCache::new();
     for item in fs::read_dir(dir)? {
         let entry = match item {
             Ok(e) => e,
             Err(_) => continue,
         };
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        let hidden = is_dot_hidden_name(&file_name);
+        let file_name = entry.file_name();
+        let hidden = file_name
+            .to_str()
+            .map(is_dot_hidden_name)
+            .unwrap_or_else(|| is_dot_hidden_name(&file_name.to_string_lossy()));
         if !show_hidden && hidden {
             continue;
         }
-        if let Ok(fe) = build_file_entry(&entry.path()) {
+        if let Ok(fe) = build_file_entry_with_cache(&entry.path(), Some(&mut id_cache)) {
             entries.push(fe);
         }
     }
     sort_entries(&mut entries, sort_key, sort_asc);
     Ok(entries)
+}
+
+#[inline]
+fn cmp_ignore_case_fast(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let len = ab.len().min(bb.len());
+        for i in 0..len {
+            let ca = ab[i].to_ascii_lowercase();
+            let cb = bb[i].to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+        }
+        ab.len().cmp(&bb.len())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
 }
 
 pub fn sort_entries(entries: &mut [FileEntry], sort_key: SortKey, sort_asc: bool) {
@@ -292,13 +362,13 @@ pub fn sort_entries(entries: &mut [FileEntry], sort_key: SortKey, sort_asc: bool
             _ => {}
         }
         let ord = match sort_key {
-            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortKey::Name => cmp_ignore_case_fast(&a.name, &b.name),
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Type => a
                 .category
                 .type_label()
                 .cmp(b.category.type_label())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                .then_with(|| cmp_ignore_case_fast(&a.name, &b.name)),
             SortKey::Modified => a.modified_secs.cmp(&b.modified_secs),
         };
         if sort_asc { ord } else { ord.reverse() }
@@ -732,13 +802,14 @@ pub fn list_trash(trash_dir: &Path, sort_key: SortKey, sort_asc: bool) -> io::Re
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let mut id_cache = IdNameCache::new();
     for item in fs::read_dir(&files_dir)? {
         let entry = match item {
             Ok(e) => e,
             Err(_) => continue,
         };
         let path = entry.path();
-        if let Ok(mut fe) = build_file_entry(&path) {
+        if let Ok(mut fe) = build_file_entry_with_cache(&path, Some(&mut id_cache)) {
             let info_path = info_dir.join(format!("{}.trashinfo", fe.name));
             if let Ok(info) = fs::read_to_string(info_path) {
                 for line in info.lines() {

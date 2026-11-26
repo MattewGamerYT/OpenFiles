@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "wayland_app.h"
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
@@ -65,6 +69,8 @@ struct WaylandApp {
     char* clipboard_mime;
     char* clipboard_data;
     struct wl_data_offer* selection_offer;
+    int pending_offer_has_uri_list;
+    int pending_offer_has_text;
     int selection_has_uri_list;
     int selection_has_text;
 
@@ -526,14 +532,13 @@ static const struct wl_seat_listener seat_listener = {
 
 // --- wl_data_offer / wl_data_device / wl_data_source ---
 static void data_offer_offer(void* data, struct wl_data_offer* offer, const char* mime_type) {
-    (void)offer;
     WaylandApp* app = (WaylandApp*)data;
     if (!mime_type) return;
-    if (strcmp(mime_type, "text/uri-list") == 0) {
+    if (strcmp(mime_type, "text/uri-list") == 0 || strcmp(mime_type, "x-special/gnome-copied-files") == 0) {
         if (offer == app->dnd_offer) app->dnd_has_uri_list = 1;
-        else app->selection_has_uri_list = 1;
+        else app->pending_offer_has_uri_list = 1;
     } else if (strcmp(mime_type, "text/plain;charset=utf-8") == 0 || strcmp(mime_type, "text/plain") == 0) {
-        if (offer != app->dnd_offer) app->selection_has_text = 1;
+        if (offer != app->dnd_offer) app->pending_offer_has_text = 1;
     }
 }
 
@@ -551,7 +556,13 @@ static char* read_offer_fd(WaylandApp* app, struct wl_data_offer* offer, const c
     if (pipe(fds) != 0) return NULL;
     wl_data_offer_receive(offer, mime_type, fds[1]);
     close(fds[1]);
-    wl_display_roundtrip(app->display);
+    wl_display_flush(app->display);
+
+    // Non-blocking bounded read so an unresponsive clipboard owner cannot stall the UI
+    int flags = fcntl(fds[0], F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
+    }
 
     char* buf = (char*)malloc(MAX_CLIPBOARD_BYTES);
     if (!buf) {
@@ -560,10 +571,28 @@ static char* read_offer_fd(WaylandApp* app, struct wl_data_offer* offer, const c
     }
 
     int total = 0;
+    uint64_t deadline = monotonic_ms() + 350ULL;
     while (total < MAX_CLIPBOARD_BYTES - 1) {
         ssize_t n = read(fds[0], buf + total, (size_t)(MAX_CLIPBOARD_BYTES - 1 - total));
-        if (n <= 0) break;
-        total += (int)n;
+        if (n > 0) {
+            total += (int)n;
+            continue;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+        uint64_t now = monotonic_ms();
+        if (now >= deadline) {
+            break;
+        }
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+        int rem = (int)(deadline - now);
+        if (poll(&pfd, 1, rem) <= 0) {
+            break;
+        }
     }
     close(fds[0]);
     buf[total] = '\0';
@@ -574,6 +603,8 @@ static char* read_offer_fd(WaylandApp* app, struct wl_data_offer* offer, const c
 static void data_device_data_offer(void* data, struct wl_data_device* dev, struct wl_data_offer* offer) {
     (void)dev;
     WaylandApp* app = (WaylandApp*)data;
+    app->pending_offer_has_uri_list = 0;
+    app->pending_offer_has_text = 0;
     wl_data_offer_add_listener(offer, &data_offer_listener, app);
 }
 
@@ -644,8 +675,15 @@ static void data_device_selection(void* data, struct wl_data_device* dev, struct
         wl_data_offer_destroy(app->selection_offer);
     }
     app->selection_offer = offer;
-    app->selection_has_uri_list = 0;
-    app->selection_has_text = 0;
+    if (offer) {
+        app->selection_has_uri_list = app->pending_offer_has_uri_list;
+        app->selection_has_text = app->pending_offer_has_text;
+    } else {
+        app->selection_has_uri_list = 0;
+        app->selection_has_text = 0;
+    }
+    app->pending_offer_has_uri_list = 0;
+    app->pending_offer_has_text = 0;
 }
 
 static const struct wl_data_device_listener data_device_listener = {
@@ -677,6 +715,10 @@ static void data_source_cancelled(void* data, struct wl_data_source* source) {
     if (app->clipboard_source == source) {
         wl_data_source_destroy(source);
         app->clipboard_source = NULL;
+        free(app->clipboard_data);
+        app->clipboard_data = NULL;
+        free(app->clipboard_mime);
+        app->clipboard_mime = NULL;
     }
 }
 static void data_source_dnd_drop_performed(void* d, struct wl_data_source* s) { (void)d; (void)s; }
@@ -867,7 +909,7 @@ int wl_app_poll_events(WaylandApp* app, OpenFilesEvent* out_events, int max_even
         return -1;
     }
 
-    int effective_timeout = timeout_ms;
+    int effective_timeout = (app->event_head != app->event_tail) ? 0 : timeout_ms;
     if (app->repeat_active && app->repeat_rate > 0) {
         uint64_t now = monotonic_ms();
         int rem = (app->next_repeat_ms > now) ? (int)(app->next_repeat_ms - now) : 0;
@@ -956,12 +998,14 @@ void wl_app_request_close(WaylandApp* app) {
 }
 
 void wl_app_set_clipboard(WaylandApp* app, const char* mime_type, const char* data) {
-    if (!app || !app->data_dev_mgr || !app->data_device || !mime_type || !data) return;
+    if (!app || !mime_type || !data) return;
 
     free(app->clipboard_mime);
     free(app->clipboard_data);
     app->clipboard_mime = strdup(mime_type);
     app->clipboard_data = strdup(data);
+
+    if (!app->data_dev_mgr || !app->data_device) return;
 
     if (app->clipboard_source) {
         wl_data_source_destroy(app->clipboard_source);
@@ -971,19 +1015,35 @@ void wl_app_set_clipboard(WaylandApp* app, const char* mime_type, const char* da
     app->clipboard_source = wl_data_device_manager_create_data_source(app->data_dev_mgr);
     wl_data_source_add_listener(app->clipboard_source, &data_source_listener, app);
     wl_data_source_offer(app->clipboard_source, mime_type);
-    if (strcmp(mime_type, "text/plain;charset=utf-8") == 0) {
+    if (strcmp(mime_type, "text/uri-list") == 0) {
+        wl_data_source_offer(app->clipboard_source, "text/plain;charset=utf-8");
+        wl_data_source_offer(app->clipboard_source, "text/plain");
+    } else if (strcmp(mime_type, "text/plain;charset=utf-8") == 0) {
         wl_data_source_offer(app->clipboard_source, "text/plain");
     }
     wl_data_device_set_selection(app->data_device, app->clipboard_source, app->last_input_serial);
+    wl_display_flush(app->display);
 }
 
 int wl_app_get_clipboard(WaylandApp* app, const char* mime_type, char* out_buf, int buf_cap) {
-    if (!app || !out_buf || buf_cap <= 1) return 0;
-    if (app->clipboard_data && app->clipboard_mime && strcmp(app->clipboard_mime, mime_type) == 0) {
+    if (!app || !mime_type || !out_buf || buf_cap <= 1) return 0;
+    if (app->clipboard_data && app->clipboard_mime &&
+        (app->clipboard_source != NULL || !app->data_dev_mgr || !app->data_device) &&
+        (strcmp(app->clipboard_mime, mime_type) == 0 ||
+         (strcmp(app->clipboard_mime, "text/uri-list") == 0 &&
+          (strcmp(mime_type, "text/plain;charset=utf-8") == 0 || strcmp(mime_type, "text/plain") == 0)))) {
         int n = snprintf(out_buf, (size_t)buf_cap, "%s", app->clipboard_data);
         return n > buf_cap - 1 ? buf_cap - 1 : n;
     }
     if (!app->selection_offer) return 0;
+    if ((strcmp(mime_type, "text/uri-list") == 0 || strcmp(mime_type, "x-special/gnome-copied-files") == 0) &&
+        !app->selection_has_uri_list) {
+        return 0;
+    }
+    if ((strcmp(mime_type, "text/plain;charset=utf-8") == 0 || strcmp(mime_type, "text/plain") == 0) &&
+        !app->selection_has_text) {
+        return 0;
+    }
     int len = 0;
     char* res = read_offer_fd(app, app->selection_offer, mime_type, &len);
     if (!res) return 0;

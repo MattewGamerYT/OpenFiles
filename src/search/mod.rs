@@ -22,6 +22,7 @@ pub enum SearchUpdate {
 pub struct SearchHandle {
     cancel: Arc<AtomicBool>,
     pub rx: Receiver<SearchUpdate>,
+    #[allow(dead_code)]
     pub generation: u64,
 }
 

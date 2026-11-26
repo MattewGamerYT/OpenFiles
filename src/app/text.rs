@@ -28,13 +28,14 @@ pub enum TextStyle {
 struct FaceEntry {
     face: FontFace,
     ascent: f32,
-    line_height: f32,
 }
 
 pub struct TextRenderer {
     faces: HashMap<TextStyle, FaceEntry>,
     glyphs: HashMap<(TextStyle, char), CachedGlyph>,
     atlas_pixels: Vec<u8>,
+    scratch_glyph: Vec<u8>,
+    scratch_text: String,
     atlas_slot: u32,
     cursor_x: u32,
     cursor_y: u32,
@@ -54,18 +55,17 @@ impl TextRenderer {
         let mut faces = HashMap::new();
         for (style, path, px) in [
             (TextStyle::UiSmall, &sans_path, (12.0 * s).round() as u32),
-            (TextStyle::UiBody, &sans_path, (13.5 * s).round() as u32),
-            (TextStyle::UiTitle, &sans_path, (16.0 * s).round() as u32),
+            (TextStyle::UiBody, &sans_path, (13.0 * s).round() as u32),
+            (TextStyle::UiTitle, &sans_path, (15.5 * s).round() as u32),
             (TextStyle::MonoSmall, &mono_path, (12.0 * s).round() as u32),
         ] {
             if let Some(face) = FontFace::open(path, px) {
-                let (asc, _desc, lh) = face.line_metrics();
+                let (asc, _desc, _lh) = face.line_metrics();
                 faces.insert(
                     style,
                     FaceEntry {
                         face,
                         ascent: asc / s,
-                        line_height: lh / s,
                     },
                 );
             }
@@ -73,8 +73,10 @@ impl TextRenderer {
 
         Self {
             faces,
-            glyphs: HashMap::new(),
+            glyphs: HashMap::with_capacity(256),
             atlas_pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize],
+            scratch_glyph: vec![0u8; 256 * 256],
+            scratch_text: String::with_capacity(128),
             atlas_slot: 0,
             cursor_x: 1,
             cursor_y: 1,
@@ -95,17 +97,14 @@ impl TextRenderer {
         *self = Self::new(s);
     }
 
-    pub fn line_height(&self, style: TextStyle) -> f32 {
-        self.faces.get(&style).map(|f| f.line_height).unwrap_or(18.0)
-    }
-
     fn ensure_glyph(&mut self, style: TextStyle, ch: char) -> Option<CachedGlyph> {
         if let Some(&g) = self.glyphs.get(&(style, ch)) {
             return Some(g);
         }
-        let entry = self.faces.get(&style)?;
-        let mut scratch = vec![0u8; 256 * 256];
-        let metrics = entry.face.rasterize_glyph(ch, &mut scratch)?;
+        let metrics = {
+            let entry = self.faces.get(&style)?;
+            entry.face.rasterize_glyph(ch, &mut self.scratch_glyph)?
+        };
 
         let gw = metrics.width;
         let gh = metrics.height;
@@ -144,7 +143,7 @@ impl TextRenderer {
                 let src_off = (r * gw) as usize;
                 let dst_off = ((ay + r) * ATLAS_SIZE + ax) as usize;
                 self.atlas_pixels[dst_off..dst_off + gw as usize]
-                    .copy_from_slice(&scratch[src_off..src_off + gw as usize]);
+                    .copy_from_slice(&self.scratch_glyph[src_off..src_off + gw as usize]);
             }
 
             self.cursor_x += gw + 2;
@@ -179,26 +178,6 @@ impl TextRenderer {
         x
     }
 
-    pub fn truncate_ellipsis(&mut self, style: TextStyle, text: &str, max_width: f32) -> String {
-        if self.measure(style, text) <= max_width {
-            return text.to_string();
-        }
-        let ell_w = self.measure(style, "...");
-        let budget = (max_width - ell_w).max(0.0);
-        let mut out = String::new();
-        let mut w = 0.0;
-        for ch in text.chars() {
-            let cw = self.ensure_glyph(style, ch).map(|g| g.advance_x).unwrap_or(0.0);
-            if w + cw > budget {
-                break;
-            }
-            out.push(ch);
-            w += cw;
-        }
-        out.push_str("...");
-        out
-    }
-
     pub fn upload_if_dirty(&mut self, gfx: &GfxBackend) {
         if self.dirty {
             let slot = gfx.upload_texture(self.atlas_slot, ATLAS_SIZE, ATLAS_SIZE, &self.atlas_pixels, true);
@@ -222,43 +201,125 @@ impl TextRenderer {
         let ascent = self.faces.get(&style).map(|f| f.ascent).unwrap_or(12.0);
         let baseline_y = y + ascent;
         let mut pen_x = x;
-
-        // Ensure glyphs first so atlas_slot exists after upload_if_dirty; caller uploads before render_frame
-        let chars: Vec<char> = text.chars().collect();
-        let mut items = Vec::with_capacity(chars.len());
-        for ch in chars {
-            if let Some(g) = self.ensure_glyph(style, ch) {
-                items.push(g);
-            }
-        }
-
         let slot = self.atlas_slot.max(1);
-        for g in items {
-            if g.w > 0.0 && g.h > 0.0 {
-                cmds.push(DrawCmd::tex(TexCmd {
-                    x: (pen_x + g.bearing_x).round(),
-                    y: (baseline_y - g.bearing_y).round(),
-                    w: g.w,
-                    h: g.h,
-                    u0: g.u0,
-                    v0: g.v0,
-                    u1: g.u1,
-                    v1: g.v1,
-                    r: color.0,
-                    g: color.1,
-                    b: color.2,
-                    a: color.3,
-                    mode: 0, // R8 alpha glyph
-                    tex_slot: slot,
-                    corner_radius: 0.0,
-                    _pad: 0.0,
-                    clip_x: clip[0],
-                    clip_y: clip[1],
-                    clip_w: clip[2],
-                    clip_h: clip[3],
-                }));
+
+        for ch in text.chars() {
+            if let Some(g) = self.ensure_glyph(style, ch) {
+                if g.w > 0.0 && g.h > 0.0 {
+                    cmds.push(DrawCmd::tex(TexCmd {
+                        x: (pen_x + g.bearing_x).round(),
+                        y: (baseline_y - g.bearing_y).round(),
+                        w: g.w,
+                        h: g.h,
+                        u0: g.u0,
+                        v0: g.v0,
+                        u1: g.u1,
+                        v1: g.v1,
+                        r: color.0,
+                        g: color.1,
+                        b: color.2,
+                        a: color.3,
+                        mode: 0, // R8 alpha glyph
+                        tex_slot: slot,
+                        corner_radius: 0.0,
+                        _pad: 0.0,
+                        clip_x: clip[0],
+                        clip_y: clip[1],
+                        clip_w: clip[2],
+                        clip_h: clip[3],
+                    }));
+                }
+                pen_x += g.advance_x;
             }
-            pen_x += g.advance_x;
         }
+    }
+
+    /// Draws `text` truncated with `...` if wider than `max_width`, without heap allocations.
+    /// Returns the actual rendered pixel width.
+    pub fn draw_text_truncated(
+        &mut self,
+        cmds: &mut Vec<DrawCmd>,
+        style: TextStyle,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        color: Color,
+        clip: [f32; 4],
+    ) -> f32 {
+        let full_w = self.measure(style, text);
+        if full_w <= max_width {
+            self.draw_text(cmds, style, text, x, y, color, clip);
+            return full_w;
+        }
+        let ell_w = self.measure(style, "...");
+        let budget = (max_width - ell_w).max(0.0);
+        self.scratch_text.clear();
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            let cw = self.ensure_glyph(style, ch).map(|g| g.advance_x).unwrap_or(0.0);
+            if w + cw > budget {
+                break;
+            }
+            self.scratch_text.push(ch);
+            w += cw;
+        }
+        self.scratch_text.push_str("...");
+        let final_w = w + ell_w;
+        let ascent = self.faces.get(&style).map(|f| f.ascent).unwrap_or(12.0);
+        let baseline_y = y + ascent;
+        let mut pen_x = x;
+        let slot = self.atlas_slot.max(1);
+        let mut tmp = std::mem::take(&mut self.scratch_text);
+        for ch in tmp.chars() {
+            if let Some(g) = self.ensure_glyph(style, ch) {
+                if g.w > 0.0 && g.h > 0.0 {
+                    cmds.push(DrawCmd::tex(TexCmd {
+                        x: (pen_x + g.bearing_x).round(),
+                        y: (baseline_y - g.bearing_y).round(),
+                        w: g.w,
+                        h: g.h,
+                        u0: g.u0,
+                        v0: g.v0,
+                        u1: g.u1,
+                        v1: g.v1,
+                        r: color.0,
+                        g: color.1,
+                        b: color.2,
+                        a: color.3,
+                        mode: 0,
+                        tex_slot: slot,
+                        corner_radius: 0.0,
+                        _pad: 0.0,
+                        clip_x: clip[0],
+                        clip_y: clip[1],
+                        clip_w: clip[2],
+                        clip_h: clip[3],
+                    }));
+                }
+                pen_x += g.advance_x;
+            }
+        }
+        tmp.clear();
+        self.scratch_text = tmp;
+        final_w
+    }
+
+    pub fn measure_truncated(&mut self, style: TextStyle, text: &str, max_width: f32) -> f32 {
+        let full_w = self.measure(style, text);
+        if full_w <= max_width {
+            return full_w;
+        }
+        let ell_w = self.measure(style, "...");
+        let budget = (max_width - ell_w).max(0.0);
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            let cw = self.ensure_glyph(style, ch).map(|g| g.advance_x).unwrap_or(0.0);
+            if w + cw > budget {
+                break;
+            }
+            w += cw;
+        }
+        w + ell_w
     }
 }
