@@ -29,6 +29,8 @@ sudo pacman -S --needed \
   freetype2 fontconfig sqlite poppler
 ```
 
+> Note: `wayland/protocols/` includes bundled copies of `xdg-shell.xml` and `xdg-decoration-unstable-v1.xml`, so `build.rs` automatically falls back to them if `wayland-protocols` is not installed on the host.
+
 Ensure Rust 2024 toolchain is active:
 
 ```bash

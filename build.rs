@@ -26,16 +26,21 @@ fn main() {
     let freetype = pkg_config::Config::new().probe("freetype2").expect("freetype2 dev package required");
     let fontconfig = pkg_config::Config::new().probe("fontconfig").expect("fontconfig dev package required");
 
-    // Locate wayland-protocols pkgdatadir
-    let protocols_dir = pkg_config::get_variable("wayland-protocols", "pkgdatadir")
-        .unwrap_or_else(|_| "/usr/share/wayland-protocols".to_string());
-    let protocols_path = Path::new(&protocols_dir);
+    println!("cargo:rerun-if-changed=wayland/protocols/xdg-shell.xml");
+    println!("cargo:rerun-if-changed=wayland/protocols/xdg-decoration-unstable-v1.xml");
 
-    let xdg_shell_xml = protocols_path.join("stable/xdg-shell/xdg-shell.xml");
-    let xdg_deco_xml = protocols_path.join("unstable/xdg-decoration/xdg-decoration-unstable-v1.xml");
-
-    assert!(xdg_shell_xml.exists(), "Missing {}", xdg_shell_xml.display());
-    assert!(xdg_deco_xml.exists(), "Missing {}", xdg_deco_xml.display());
+    // Locate Wayland protocol XMLs:
+    // 1) pkg-config `wayland-protocols` pkgdatadir
+    // 2) standard system directories (/usr/share/wayland-protocols, /usr/local/share/wayland-protocols)
+    // 3) bundled fallback XMLs in wayland/protocols/
+    let xdg_shell_xml = resolve_protocol_xml(
+        "stable/xdg-shell/xdg-shell.xml",
+        "wayland/protocols/xdg-shell.xml",
+    );
+    let xdg_deco_xml = resolve_protocol_xml(
+        "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml",
+        "wayland/protocols/xdg-decoration-unstable-v1.xml",
+    );
 
     // Generate Wayland protocol headers and C glue via wayland-scanner
     let xdg_shell_h = out_dir.join("xdg-shell-client-protocol.h");
@@ -89,6 +94,41 @@ fn main() {
     }
 
     build.compile("openfiles_gfx");
+}
+
+fn resolve_protocol_xml(system_rel: &str, bundled_rel: &str) -> PathBuf {
+    println!("cargo:rerun-if-env-changed=OPENFILES_USE_BUNDLED_PROTOCOLS");
+    let force_bundled = env::var("OPENFILES_USE_BUNDLED_PROTOCOLS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if !force_bundled {
+        if let Ok(pkgdatadir) = pkg_config::get_variable("wayland-protocols", "pkgdatadir") {
+            let candidate = Path::new(&pkgdatadir).join(system_rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+
+        for base in [
+            "/usr/share/wayland-protocols",
+            "/usr/local/share/wayland-protocols",
+        ] {
+            let candidate = Path::new(base).join(system_rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+
+    let bundled = PathBuf::from(bundled_rel);
+    assert!(
+        bundled.exists(),
+        "Could not find Wayland protocol XML '{}' in system wayland-protocols or bundled '{}'",
+        system_rel,
+        bundled.display()
+    );
+    bundled
 }
 
 fn run_wayland_scanner(mode: &str, xml: &Path, out: &Path) {
