@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OpenFiles
+GenericName=File Manager
+Comment=Minimalist native Linux file manager with Vulkan rendering and Wayland integration
+Exec=openfiles %F
+Icon=openfiles
+Terminal=false
+Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;
+StartupNotify=true
+X-KDE-Wayland-Interfaces=org_kde_plasma_window_management

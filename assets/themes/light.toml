@@ -1,0 +1,11 @@
+# OpenFiles Light Theme Reference
+name = "OpenFiles Light"
+variant = "light"
+bg_window = "#F7F8FA"
+bg_sidebar = "#EDF0F5"
+bg_toolbar = "#FFFFFF"
+bg_card = "#FFFFFF"
+border_subtle = "#DADEE6"
+text_primary = "#181C24"
+text_secondary = "#5A6372"
+accent = "#2563EB"

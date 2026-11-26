@@ -1,0 +1,6 @@
+{
+  "name": "OpenFiles",
+  "description": "Native Linux file manager written in Rust 2024 and C with Vulkan rendering and native Wayland integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
